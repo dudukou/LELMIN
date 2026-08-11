@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "problem": "waterno2",
+  "objective_sense": "minimize",
+  "model_format": "pyomo_python",
+  "source": "MINLPLib",
+  "splits": {
+    "train": [
+      "waterno2_01",
+      "waterno2_02",
+      "waterno2_03",
+      "waterno2_04",
+      "waterno1_06",
+      "waterno1_09"
+    ],
+    "test": [
+      "waterno2_12",
+      "waterno2_18",
+      "waterno2_24"
+    ],
+    "reference": [
+      "waterno2_06",
+      "waterno2_09"
+    ]
+  },
+  "bks_file": "bks.json",
+  "bks_instances": [
+    "waterno2_01",
+    "waterno2_02",
+    "waterno2_04",
+    "waterno2_06",
+    "waterno2_09",
+    "waterno2_12",
+    "waterno2_18",
+    "waterno2_24"
+  ],
+  "instances_without_bks": [
+    "waterno1_06",
+    "waterno1_09",
+    "waterno2_03"
+  ]
+}
