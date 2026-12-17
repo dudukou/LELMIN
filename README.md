@@ -5,8 +5,9 @@
 This repository provides the open-source implementation of the LELMIN framework introduced in the following paper.<br>
 本仓库提供以下论文所提出的 LELMIN 框架的开源实现。
 
-The work is down with the group ZJUChEPSE：https://github.com/ZJUChEPSE.
-Code can also be seen in https://github.com/ZJUChEPSE/LELMIN
+This work was carried out in collaboration with the [ZJUChEPSE](https://github.com/ZJUChEPSE) research group at Zhejiang University.
+
+The source code is also available at [ZJUChEPSE/LELMIN](https://github.com/ZJUChEPSE/LELMIN).
 
 > **[Large language model-driven adaptive large neighborhood search for designing large-scale heat exchanger networks](https://doi.org/10.1016/j.ces.2026.125669)**<br>
 > Hangrui Yang, Xiaodong Hong, Jingdai Wang, Yongrong Yang, Zuwei Liao<br>
