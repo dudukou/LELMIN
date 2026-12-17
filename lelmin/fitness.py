@@ -11,7 +11,7 @@ FITNESS_EPSILON = 1e-12
 
 
 def relative_improvement(initial: Any, best: Any) -> float:
-    """Return the relative objective improvement defined by manuscript Eq. (11)."""
+    """Return the HENS relative improvement defined by manuscript Eq. (10)."""
     try:
         initial_value = float(initial)
         best_value = float(best)
@@ -19,13 +19,19 @@ def relative_improvement(initial: Any, best: Any) -> float:
         return 0.0
     if not math.isfinite(initial_value) or not math.isfinite(best_value):
         return 0.0
-    return abs(initial_value - best_value) / (abs(initial_value) + FITNESS_EPSILON)
+    # HENS is a minimization problem.  The incumbent update in the search
+    # keeps ``best`` no larger than ``initial``; retaining the signed
+    # numerator also makes an unexpected deterioration visible instead of
+    # turning it into a spurious positive improvement.
+    return (initial_value - best_value) / (
+        abs(initial_value) + FITNESS_EPSILON
+    )
 
 
 def mean_relative_improvement(
     evaluations: Sequence[Mapping[str, Any]],
 ) -> float:
-    """Average Eq. (11) over runs per instance, then over instances."""
+    """Average Eq. (10) over runs per instance, then over instances."""
     by_instance: dict[str, list[float]] = defaultdict(list)
     for evaluation in evaluations:
         instance = str(evaluation.get("case", ""))

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from itertools import zip_longest
 from collections import defaultdict
 from typing import Any, Sequence
 
@@ -23,6 +24,7 @@ from ..physics import (
 from .ranked import (
     _build_score_ranked_action_candidates,
 )
+from .general_mxn import _build_general_mxn_candidates
 
 
 def _build_coupled_reroute_candidates(
@@ -36,10 +38,11 @@ def _build_coupled_reroute_candidates(
     restart_counter: dict[str, int] | None = None,
     limit: int = 900,
 ) -> list[dict[str, Any]]:
-    """Compose connected score-ranked moves into a bounded multi-edge reroute.
+    """Build bounded connected reroutes and optional general m×n exchanges.
 
-    The operator only combines independently scored local moves which share a
-    process stream. It does not read a reference topology or case-specific
+    The chain subtype combines local moves sharing a process stream. The
+    optional general subtype separately supports disconnected exchanges.
+    Neither reads a reference topology or case-specific
     edge identifier. Repeated 2-4 edge chains can traverse a larger connected
     topology difference while keeping each NLP subproblem local.
     """
@@ -554,7 +557,18 @@ def _build_coupled_reroute_candidates(
             tuple(row["state_key"]),
         )
     )
-    combined = chain_rows + base_rows
+    if os.environ.get("LELMIN_HEN_GENERAL_MXN", "0") == "1":
+        general_rows = _build_general_mxn_candidates(
+            case, data, source, match_set, strategy=strategy,
+            destroy_context=base_context, exploration_history=history,
+            restart_counter=restart_counter, limit=limit,
+        )
+        # Shared finite-budget interleaving prevents either family from
+        # unconditionally hiding the other behind a full candidate list.
+        combined = [row for pair in zip_longest(general_rows, chain_rows + base_rows)
+                    for row in pair if row is not None]
+    else:
+        combined = chain_rows + base_rows
     output: list[dict[str, Any]] = []
     seen: set[tuple[int, ...]] = set()
     for row in combined:

@@ -36,6 +36,7 @@ from .strategy import (
 
 from .evaluation import (
     _evaluate_full_state,
+    _record_counter,
 )
 
 
@@ -132,17 +133,14 @@ def _utility_only_initial_state(match_set: HENMatchSet) -> list[int]:
 
 
 def _fixed_feasible_initial_record(case: str) -> dict[str, Any]:
-    path = (
-        Path(__file__).resolve().parents[3]
-        / "benchmarks"
-        / "hen"
-        / "initial_states.json"
-    )
+    from ...tools.paths import initial_states_path
+
+    path = initial_states_path(case)
     payload = json.loads(path.read_text(encoding="utf-8"))
-    record = payload.get("states", {}).get(str(case))
+    record = payload.get(str(case))
     if not record:
         raise ValueError(f"no fixed feasible initial state for {case}")
-    return record
+    return {**record, "objective": record["tac"]}
 
 
 def _fixed_feasible_initial_state(case: str, match_set: HENMatchSet) -> list[int]:
@@ -180,6 +178,10 @@ def _external_initial_record(path: str | Path, case: str) -> Any:
             )
         elif case in payload:
             candidate = payload[case]
+    if isinstance(candidate, dict) and "dataset" in candidate:
+        from ...problems.hen.instances import case_dataset
+        if candidate["dataset"] != case_dataset(case):
+            raise ValueError(f"Initial data version mismatch for {case}")
     return candidate
 
 
@@ -215,11 +217,21 @@ def _external_initial_physical_snapshot(
     case: str,
     state: Sequence[int],
 ) -> dict[str, Any] | None:
-    """Return a matching complete physical snapshot, if one was supplied."""
+    """Return a matching complete physical snapshot, if one was supplied.
+
+    Accepts result.json payloads that store the strict verification under a
+    nested ``strict_verification`` block (with ``q``/``q_rows``/``exchangers``)
+    and the state under ``best_state``; the snapshot is only returned when the
+    recorded state matches the requested one and a physical (q or exchanger)
+    record is present.
+    """
     record = _external_initial_record(path, case)
     if not isinstance(record, dict):
         return None
-    recorded_state = record.get("state", record.get("state_vector"))
+    recorded_state = record.get(
+        "best_state",
+        record.get("state", record.get("state_vector")),
+    )
     if not isinstance(recorded_state, list):
         return None
     try:
@@ -227,11 +239,29 @@ def _external_initial_physical_snapshot(
             return None
     except (TypeError, ValueError):
         return None
-    if not isinstance(record.get("q"), (list, dict)) and not isinstance(
-        record.get("exchangers"), list
+    strict = record.get("best_strict_verification") or record.get("strict_verification")
+    snapshot_q = record.get("q")
+    if snapshot_q is None and isinstance(strict, dict):
+        snapshot_q = strict.get("q")
+        if snapshot_q is None:
+            snapshot_q = strict.get("q_rows")
+    exchangers = record.get("exchangers")
+    if exchangers is None and isinstance(strict, dict):
+        exchangers = strict.get("exchangers")
+    if not isinstance(snapshot_q, (list, dict)) and not isinstance(
+        exchangers, list
     ):
         return None
-    return record
+    merged = dict(record)
+    if snapshot_q is not None:
+        merged["q"] = snapshot_q
+    if exchangers is not None:
+        merged["exchangers"] = exchangers
+    if isinstance(strict, dict):
+        for key in ("stream_temp", "stream_temperatures"):
+            if key not in merged and strict.get(key) is not None:
+                merged[key] = strict[key]
+    return merged
 
 
 def _fixed_bad_initial_state(data: tuple[Any, ...], match_set: HENMatchSet) -> list[int]:
@@ -476,6 +506,26 @@ def _seed_initial_state(
     strategy: HENStrategyProgram | None = None,
     initial_state_method: str = "constructive",
 ) -> list[int]:
+    from .shared_cache import enabled, initial_cached
+    arguments = (case, data, match_set, max_eval_trials, state_time_limit_s,
+                 eval_counters, strategy, initial_state_method)
+    if not enabled() or strategy is not None or max_eval_trials <= 0:
+        return _seed_initial_state_uncached(*arguments)
+    return initial_cached(case, match_set, initial_state_method, max_eval_trials,
+        state_time_limit_s, None, lambda: _seed_initial_state_uncached(*arguments),
+        eval_counters if eval_counters is not None else {})
+
+
+def _seed_initial_state_uncached(
+    case: str,
+    data: tuple[Any, ...],
+    match_set: HENMatchSet,
+    max_eval_trials: int = 200,
+    state_time_limit_s: float | None = None,
+    eval_counters: dict[str, int] | None = None,
+    strategy: HENStrategyProgram | None = None,
+    initial_state_method: str = "constructive",
+) -> list[int]:
     method = initial_state_method.replace("-", "_").lower()
     if method in {
         "legacy_if_feasible",
@@ -560,7 +610,25 @@ def _seed_initial_state(
         if result.get("feasible"):
             return state
         best_effort = state
-    return best_effort
+    if method == "constructive":
+        # Stream coverage alone does not imply a feasible heat balance. If the
+        # structural pool fails, construct utilities from the instance itself;
+        # this uses no archived topology, witness, BKS or candidate scorer.
+        utility_state = _utility_only_initial_state(match_set)
+        _record_counter(eval_counters, "initialization_utility_fallback_attempts")
+        result = _evaluate_full_state(
+            case,
+            match_set.expand_state(utility_state),
+            state_time_limit_s=state_time_limit_s,
+            counters=eval_counters,
+        )
+        if result.get("feasible"):
+            _record_counter(eval_counters, "initialization_utility_fallback_successes")
+            return utility_state
+    raise RuntimeError(
+        f"No verified feasible HEN initial state for {case}; "
+        "stop before running an unscorable search"
+    )
 
 
 def _candidate_structure_score(

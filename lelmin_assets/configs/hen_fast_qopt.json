@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "id": "hen_fast_qopt",
+  "scope": "Non-isothermal SWS with IPOPT for splits and fast_qopt for unsplit networks.",
+  "environment": {
+    "LELMIN_HEN_EFFECTIVE_SIZES": "1",
+    "LELMIN_HEN_PARALLEL_EVAL_WORKERS": "1",
+    "LELMIN_HEN_FAST_QOPT": "1",
+    "LELMIN_HEN_SOLVER_CONTEXT": "1",
+    "LELMIN_HEN_SEARCH_SOLVERS": "niso_ipopt",
+    "LELMIN_HEN_RELATIVE_SA": "0",
+    "LELMIN_HEN_AOS_TIME_NORMALIZED": "0",
+    "LELMIN_HEN_AOS_WEIGHT_FLOOR": "0",
+    "LELMIN_HEN_AOS_PAIR_POLICY": "cartesian",
+    "LELMIN_HEN_AOS_MU": "0.2",
+    "LELMIN_HEN_AOS_EPSILON": "0.05",
+    "LELMIN_HEN_SINGLE_ACTION_SCORE": "1",
+    "LELMIN_HEN_REPAIRS": "conditional_reroute,split_merge,coupled_reroute,topology_stage,utility_process_chain",
+    "LELMIN_HEN_GENERAL_MXN": "1",
+    "LELMIN_HEN_SHARED_MXN": "1",
+    "LELMIN_HEN_SINGLE_REPAIR_CANDIDATE": "1",
+    "LELMIN_HEN_BUNDLE_SCORING": "1",
+    "LELMIN_HEN_INTEGRATED_REFINE": "1"
+  },
+  "defaults": {
+    "iterations": 1000000,
+    "seconds": 300,
+    "state_seconds": 180,
+    "seed_eval_trials": 0
+  }
+}

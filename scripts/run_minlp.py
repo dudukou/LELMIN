@@ -11,6 +11,7 @@ ensure_repo_path()
 
 from lelmin.lns.common import compile_scoring_namespace  # noqa: E402
 from lelmin.lns.minlp import (  # noqa: E402
+    DEFAULT_NLP_TIME_LIMIT_S,
     MINLPLNSConfig,
     default_compute_neighbor_score,
     run_minlp_lns,
@@ -19,6 +20,7 @@ from lelmin.benchmarks import (  # noqa: E402
     load_benchmark_manifest,
     load_pyomo_model,
 )
+from lelmin.tools.paths import asset_root
 
 
 PROBLEMS = ("waterno2", "autocorr_bern")
@@ -58,7 +60,7 @@ def main() -> None:
         "--destroy-fractions",
         nargs="+",
         type=float,
-        default=[0.05, 0.10, 0.20],
+        default=[0.01, 0.05, 0.10, 0.20],
     )
     parser.add_argument(
         "--repair-operators",
@@ -68,7 +70,14 @@ def main() -> None:
     )
     parser.add_argument("--initial-trials", type=int, default=20)
     parser.add_argument("--solver", default="ipopt")
-    parser.add_argument("--state-time-limit-sec", type=float, default=300.0)
+    parser.add_argument("--seconds", type=float, default=7200.0,
+                        help="search wall budget checked between evaluations (default: 7200 s)")
+    parser.add_argument(
+        "--state-time-limit-sec",
+        type=float,
+        default=DEFAULT_NLP_TIME_LIMIT_S,
+        help="time limit per fixed-discrete NLP solve (default: 180 s / 3 min; IPOPT CPU time)",
+    )
     parser.add_argument(
         "--score-code",
         default="",
@@ -83,7 +92,7 @@ def main() -> None:
     parser.add_argument("--output", default="")
     args = parser.parse_args()
 
-    root = Path(__file__).resolve().parents[1]
+    root = asset_root()
     manifest = load_benchmark_manifest(root, args.problem)
     declared = manifest.instances(args.split)
     selected = tuple(args.cases) if args.cases else declared
@@ -103,6 +112,7 @@ def main() -> None:
         initial_trials=max(0, int(args.initial_trials)),
         solver=str(args.solver),
         state_time_limit_s=max(1.0, float(args.state_time_limit_sec)),
+        time_limit_s=args.seconds,
     )
 
     records = []
@@ -116,19 +126,25 @@ def main() -> None:
         )
         records.append(
             {
+                "score_scope": "user_supplied_generic_score" if args.score_code else "framework_default",
                 "problem": args.problem,
                 "split": args.split,
                 "instance": instance,
+                "status": "feasible" if result.feasible_evaluations else "no_feasible_solution",
+                "solver": config.solver,
+                "state_time_limit_sec": config.state_time_limit_s,
                 **result.as_dict(),
             }
         )
 
-    text = json.dumps({"records": records}, indent=2, ensure_ascii=True)
+    text = json.dumps({"records": records}, indent=2, ensure_ascii=True, allow_nan=False)
     if args.output:
         output = Path(args.output)
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(text + "\n", encoding="utf-8")
     print(text)
+    if any(record["status"] != "feasible" for record in records):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

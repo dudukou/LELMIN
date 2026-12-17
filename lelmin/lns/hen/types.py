@@ -3,18 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 from ...problems.hen.instances import example as ExampleData
 from ...problems.hen.tac_model import state_template
 from ...profiles import HENMatchSet, Match, build_hen_matches_and_qs
 
 
-HEN_SIGNATURE = (
-    "compute_neighbor_score(data, state, matches, base=1.0, qs=None, "
-    "exploration_history=None, restart_counter=None, "
-    "physical_feature=None, **kwargs)"
-)
+from ...scoring_interface import HEN_CALL_SIGNATURE as HEN_SIGNATURE
 
 
 HEN_PUBLIC_EDGE_FEATURE_NAMES = (
@@ -58,8 +54,30 @@ PUBLIC_HEN_REPAIRS = (
     "topology_stage",
 )
 
-# Optional solver backends remain variants of the four public repair families.
-HEN_REPAIR_VARIANTS = PUBLIC_HEN_REPAIRS + ("topology_stage_baron",)
+HEN_REPAIR_VARIANTS = PUBLIC_HEN_REPAIRS + ("utility_process_chain",)
+
+
+def configured_repairs(environment: Mapping[str, str]) -> tuple[str, ...]:
+    """Validate the public HEN configuration before loading or scoring a state."""
+    for key in ("LELMIN_HEN_REGION_MILP", "LELMIN_HEN_GLOBAL_BOOTSTRAP", "LELMIN_HEN_GLOBAL_RESTORATION"):
+        if str(environment.get(key, "")).strip().lower() in {"1", "true", "yes", "on"}:
+            raise ValueError(f"Unsupported HEN option: {key}")
+    for key in ("LELMIN_HEN_SEARCH_SOLVERS", "LELMIN_HEN_SOLVER_ORDER"):
+        for entry in environment.get(key, "").split(";"):
+            requested = entry.split("=", 1)[-1].split(",")
+            if any(name.strip() not in {"", "niso_ipopt", "ipopt"} for name in requested):
+                raise ValueError(f"Unsupported solver in {key}. Use niso_ipopt.")
+    raw = environment.get("LELMIN_HEN_REPAIRS", "").strip()
+    names = [item.strip() for item in raw.split(",") if item.strip()] if raw else list(PUBLIC_HEN_REPAIRS)
+    if not names or set(names).difference(HEN_REPAIR_VARIANTS):
+        raise ValueError(
+            f"Unsupported HEN repair selection {raw!r}. "
+            f"Choose from {', '.join(HEN_REPAIR_VARIANTS)}."
+        )
+    bootstrap = str(environment.get("LELMIN_HEN_UTILITY_BOOTSTRAP", "")).strip().lower()
+    if bootstrap in {"1", "true", "yes", "on"} and "utility_process_chain" not in names:
+        names.append("utility_process_chain")
+    return tuple(names)
 
 
 HEN_ACTION_FEATURE_NAMES = (
@@ -188,6 +206,7 @@ class HENCaseResult:
     operator_weights: dict[str, float]
     qs_summary: dict[str, float]
     evaluation_summary: dict[str, Any]
+    best_strict_verification: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)

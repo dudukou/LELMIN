@@ -120,38 +120,48 @@ def _connected_components(nodes: Iterable[int], edges: Iterable[tuple[int, int]]
     return comps
 
 
-def _hen_incidence(data: tuple[Any, ...], matches: Sequence[Match]) -> tuple[list[set[str]], list[set[str]]]:
+def _hen_incidence(
+    data: tuple[Any, ...], matches: Sequence[Match]
+) -> tuple[list[set[str]], list[set[str]], list[set[str]]]:
     """
     HEN-specific symbolic incidence model used to evaluate the article formulas.
     Each match variable participates in stream heat-balance constraints, a global
     active-count constraint, and a stage assignment constraint. Continuous
-    impact counts associated heat-flow and stream temperature variables.
+    impact counts associated heat-flow and stream temperature variables. The full
+    incidence sets are retained for variable-level statistics, while the local
+    incidence sets exclude the global active-count constraint for topology
+    clustering.
     """
     constraints: list[set[str]] = []
+    local_constraints: list[set[str]] = []
     continuous: list[set[str]] = []
     for i, (h, c) in enumerate(matches):
         cons = {f"stage:{i}", "active_count"}
+        local_cons = {f"stage:{i}"}
         cont = {f"q:{i}"}
         if h != "HU":
             cons.add(f"hot_balance:{h}")
+            local_cons.add(f"hot_balance:{h}")
             cont.update({f"q_hot:{h}", f"t_hot_in:{h}", f"t_hot_out:{h}"})
         if c != "CU":
             cons.add(f"cold_balance:{c}")
+            local_cons.add(f"cold_balance:{c}")
             cont.update({f"q_cold:{c}", f"t_cold_in:{c}", f"t_cold_out:{c}"})
         constraints.append(cons)
+        local_constraints.append(local_cons)
         continuous.append(cont)
-    return constraints, continuous
+    return constraints, local_constraints, continuous
 
 
 def build_hen_profile(data: tuple[Any, ...], match_set: HENMatchSet) -> HENProfile:
-    constraints, continuous = _hen_incidence(data, match_set.matches)
+    constraints, local_constraints, continuous = _hen_incidence(data, match_set.matches)
     d_i = [len(cset) for cset in constraints]
     s_i = [len(vset) for vset in continuous]
 
     edges: list[tuple[int, int]] = []
-    for i in range(len(constraints)):
-        for j in range(i + 1, len(constraints)):
-            if constraints[i] & constraints[j]:
+    for i in range(len(local_constraints)):
+        for j in range(i + 1, len(local_constraints)):
+            if local_constraints[i] & local_constraints[j]:
                 edges.append((i, j))
     comps = _connected_components(range(len(constraints)), edges) if constraints else []
     sizes = [len(c) for c in comps]
@@ -199,6 +209,53 @@ def format_profile_for_prompt(profile: dict[str, float] | HENProfile) -> str:
         f"({vals['d']:.3f}, {vals['Dmax']:.3f}, {vals['s']:.3f}, {vals['Smax']:.3f}, "
         f"{vals['ccc']:.3f}, {vals['cca']:.3f}, {vals['ccm']:.3f})."
     )
+
+
+def build_minlp_profile(model: Any) -> dict[str, float]:
+    """Extract manuscript Eq.(4)-(8) directly from Pyomo constraint incidence.
+
+    All active constraints define co-occurrence components; continuous influence
+    is the union of continuous variables in constraints incident to each decision.
+    No objective values, search history, HEN descriptors or BKS records are read.
+    """
+    from pyomo.environ import Constraint
+    from pyomo.core.expr.visitor import identify_variables
+    from .lns.minlp import collect_discrete_variables
+
+    names = [v.name for v in collect_discrete_variables(model)]
+    index = {name: i for i, name in enumerate(names)}
+    degree = [0] * len(names)
+    continuous = [set() for _ in names]
+    parents = list(range(len(names)))
+
+    def find(i):
+        while parents[i] != i:
+            parents[i] = parents[parents[i]]
+            i = parents[i]
+        return i
+
+    count = 0
+    for constraint in model.component_data_objects(Constraint, active=True):
+        count += 1
+        members = list(identify_variables(constraint.body, include_fixed=True))
+        discrete = [index[v.name] for v in members if v.name in index]
+        linked = {v.name for v in members if not v.is_integer()}
+        for i in discrete:
+            degree[i] += 1
+            continuous[i].update(linked)
+            parents[find(i)] = find(discrete[0])
+    sizes: dict[int, int] = {}
+    for i in range(len(names)):
+        root = find(i)
+        sizes[root] = sizes.get(root, 0) + 1
+    impacts = [len(group) for group in continuous]
+    return {
+        "d": sum(degree) / max(1, len(names)), "Dmax": max(degree, default=0),
+        "s": sum(impacts) / max(1, len(names)), "Smax": max(impacts, default=0),
+        "ccc": len(sizes), "cca": len(names) / max(1, len(sizes)),
+        "ccm": max(sizes.values(), default=0), "n_discrete": len(names),
+        "n_constraints": count,
+    }
 
 
 def package_root() -> Path:

@@ -55,6 +55,7 @@ class OpenAICompatibleClient:
             "messages": [{"role": "user", "content": prompt}],
             "temperature": self.config.temperature,
             "top_p": self.config.top_p,
+            "max_tokens": int(os.getenv("LELMIN_LLM_MAX_TOKENS", "8192")),
             "extra_body": {
                 "top_k": self.config.top_k,
                 "repetition_penalty": self.config.repetition_penalty,

@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import math
+import inspect
 import os
 import random
 import signal
 from collections import Counter
+from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from ...profiles import HENMatchSet
 from ..common import compile_scoring_namespace, finite_scores
+from ...scoring_interface import check_hen_score_signature
+from ...tools.paths import si_g_path
 
 from .types import (
     FIT_ACTIVE_TARGET_COEF,
@@ -46,14 +50,370 @@ def _current_repair_name() -> str:
     return _CURRENT_REPAIR_NAME
 
 
+_CANONICAL_HEN_STRATEGY_PATH = si_g_path()
+
+
+def _canonical_hen_strategy_code() -> str:
+    """Return the canonical SI-G edge-score source selected by LELMIN."""
+    try:
+        return _CANONICAL_HEN_STRATEGY_PATH.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+
 def compile_hen_strategy(code_str: str | None) -> HENStrategyProgram:
+    # The canonical request scorer must pass through the same adapter as an
+    # explicitly supplied scorer. Loading it at the old fallback below would
+    # bypass the request/candidate-bundle adapters.
+    if not code_str:
+        code_str = _CANONICAL_HEN_STRATEGY_PATH.read_text(encoding="utf-8")
     namespace = compile_scoring_namespace(code_str, strict=bool(code_str))
     score_fn = namespace.get("compute_neighbor_score")
+    unified_score = namespace.get("score_repair_candidates")
+
+    # New evolution target: one public function, one request object, one
+    # structured result. The framework keeps its historical internal adapter
+    # signature, while the evolved code sees only the documented request.
+    if code_str and callable(score_fn):
+        try:
+            request_mode = list(inspect.signature(score_fn).parameters) == ["request"]
+        except (TypeError, ValueError):
+            request_mode = False
+        if request_mode:
+            raw_request_score = score_fn
+
+            def _make_request(
+                data, state, matches, base=1.0,
+                hot_counts=None, cold_counts=None, qs=None,
+                exploration_history=None, restart_counter=None,
+                physical_feature=None, solver_context=None, source_state=None,
+                action_features=None, action_feature_names=None,
+                action_states=None, candidate_bundle=None,
+            ):
+                bundle = dict(candidate_bundle) if isinstance(candidate_bundle, dict) else {}
+                if "repair_actions" not in bundle and isinstance(action_states, (list, tuple)):
+                    repairs = []
+                    features = action_features if isinstance(action_features, (list, tuple)) else []
+                    for index, candidate_state in enumerate(action_states):
+                        feature = features[index] if index < len(features) and isinstance(features[index], dict) else {}
+                        repairs.append({
+                            "destroy_id": feature.get("destroy_id", index),
+                            "state": list(candidate_state),
+                            "features": dict(feature),
+                        })
+                    bundle["repair_actions"] = repairs
+                return {
+                    "data": data, "state": state, "matches": matches, "base": base,
+                    "hot_counts": hot_counts, "cold_counts": cold_counts, "qs": qs,
+                    "exploration_history": exploration_history,
+                    "restart_counter": restart_counter,
+                    "physical_feature": physical_feature,
+                    "solver_context": solver_context,
+                    "source_state": source_state,
+                    "action_features": action_features,
+                    "action_feature_names": action_feature_names,
+                    "action_states": action_states,
+                    "candidate_bundle": bundle,
+                }
+
+            def request_edge_score(
+                data, state, matches, base=1.0,
+                hot_counts=None, cold_counts=None, qs=None,
+                exploration_history=None, restart_counter=None,
+                physical_feature=None, solver_context=None, source_state=None,
+            ):
+                result = raw_request_score(_make_request(
+                    data, state, matches, base=base,
+                    hot_counts=hot_counts, cold_counts=cold_counts, qs=qs,
+                    exploration_history=exploration_history,
+                    restart_counter=restart_counter,
+                    physical_feature=physical_feature,
+                    solver_context=solver_context, source_state=source_state,
+                ))
+                return result.get("neighbor_scores", []) if isinstance(result, dict) else result
+
+            def request_candidate_score(
+                data, state, matches, base=1.0, qs=None,
+                physical_feature=None, action_features=None,
+                action_feature_names=None, action_states=None,
+                solver_context=None,
+            ):
+                result = raw_request_score(_make_request(
+                    data, state, matches, base=base, qs=qs,
+                    physical_feature=physical_feature,
+                    solver_context=solver_context,
+                    action_features=action_features,
+                    action_feature_names=action_feature_names,
+                    action_states=action_states,
+                ))
+                return result.get("repair_scores", []) if isinstance(result, dict) else result
+
+            request_edge_score._lelmin_repair_action_score = request_candidate_score
+            request_edge_score._lelmin_action_aware = True
+            request_edge_score._lelmin_needs_action_states = True
+            request_edge_score._lelmin_request_unified = True
+            # The bundle coordinator uses the historical internal call shape.
+            # Keep the evolved public function request-only, but expose a
+            # private compatibility adapter that reconstructs the same request
+            # when complete destroy/repair bundles are scored.
+            def request_unified_compat(
+                data, state, matches, base=1.0,
+                hot_counts=None, cold_counts=None, qs=None,
+                exploration_history=None, restart_counter=None,
+                physical_feature=None, solver_context=None, source_state=None,
+                action_features=None, action_feature_names=None,
+                action_states=None, candidate_bundle=None,
+            ):
+                return raw_request_score(_make_request(
+                    data, state, matches, base=base,
+                    hot_counts=hot_counts, cold_counts=cold_counts, qs=qs,
+                    exploration_history=exploration_history,
+                    restart_counter=restart_counter,
+                    physical_feature=physical_feature,
+                    solver_context=solver_context,
+                    source_state=source_state,
+                    action_features=action_features,
+                    action_feature_names=action_feature_names,
+                    action_states=action_states,
+                    candidate_bundle=candidate_bundle,
+                ))
+
+            request_edge_score._lelmin_unified_raw = request_unified_compat
+            target_active_count = namespace.get("target_active_count")
+            score_candidate_match = namespace.get("score_candidate_match")
+            predict_stage = namespace.get("predict_stage")
+            return HENStrategyProgram(
+                score_fn=request_edge_score,
+                target_active_count=target_active_count if callable(target_active_count) else None,
+                score_candidate_match=score_candidate_match if callable(score_candidate_match) else None,
+                predict_stage=predict_stage if callable(predict_stage) else None,
+            )
+    is_exact_unified = False
+    # The complete physical SI-G now exposes one public
+    # ``compute_neighbor_score`` function.  Its optional action inputs allow
+    # the caller to supply both candidate pools in the same invocation without
+    # adding a second public scorer.  Keep the older
+    # ``score_repair_candidates`` entry point loadable for previously frozen
+    # isolated policies.
+    if code_str and callable(score_fn):
+        try:
+            is_exact_unified = "action_states" in inspect.signature(score_fn).parameters
+        except (TypeError, ValueError):
+            is_exact_unified = False
+        if is_exact_unified:
+            unified_score = score_fn
+    if code_str and not callable(score_fn) and callable(unified_score):
+        try:
+            is_exact_unified = "action_states" in inspect.signature(unified_score).parameters
+        except (TypeError, ValueError):
+            is_exact_unified = False
+    if is_exact_unified:
+        # Exact unified policies retain both numerical SI-G calculations in a
+        # single public function.  These adapters only satisfy the old loader
+        # and do not duplicate or alter either calculation.  The raw function
+        # remains available to the bundle coordinator for one-call scoring.
+        raw_parameters = inspect.signature(unified_score).parameters
+        raw_accepts_bundle = "candidate_bundle" in raw_parameters
+
+        def invoke_unified(
+            data, state, matches, base=1.0,
+            hot_counts=None, cold_counts=None, qs=None,
+            exploration_history=None, restart_counter=None,
+            physical_feature=None, solver_context=None, source_state=None,
+            action_features=None, action_feature_names=None,
+            action_states=None, candidate_bundle=None,
+        ):
+            features = action_features
+            states = action_states
+            names = action_feature_names
+            if isinstance(candidate_bundle, dict):
+                repairs = candidate_bundle.get("repair_actions", ())
+                repairs = list(repairs) if isinstance(repairs, (list, tuple)) else []
+                if not states:
+                    states = [
+                        list(row.get("state", ()))
+                        for row in repairs if isinstance(row, dict)
+                    ]
+                # Always synchronize the join key, even when the caller has
+                # already supplied feature rows.  ``bundle_scoring`` passes
+                # those rows separately, and silently keeping a stale or
+                # missing destroy_id would mis-pair the historical joint score.
+                supplied = list(features) if isinstance(features, (list, tuple)) else []
+                projected = []
+                for index, row in enumerate(repairs):
+                    item = dict(supplied[index]) if index < len(supplied) and isinstance(supplied[index], dict) else {}
+                    if isinstance(row, dict):
+                        item.update(dict(row.get("features", {}) or {}))
+                        item["destroy_id"] = row.get("destroy_id", index)
+                    projected.append(item)
+                if projected:
+                    features = projected
+                if not names:
+                    names = list(candidate_bundle.get("action_feature_names", ()) or ())
+            kwargs = dict(
+                base=base, hot_counts=hot_counts, cold_counts=cold_counts,
+                qs=qs, exploration_history=exploration_history,
+                restart_counter=restart_counter, physical_feature=physical_feature,
+                solver_context=solver_context, source_state=source_state,
+                action_features=features, action_feature_names=names,
+                action_states=states,
+            )
+            if raw_accepts_bundle:
+                kwargs["candidate_bundle"] = candidate_bundle
+            return unified_score(data, state, matches, **kwargs)
+
+        def unified_edge_score(
+            data, state, matches, base=1.0,
+            hot_counts=None, cold_counts=None, qs=None,
+            exploration_history=None, restart_counter=None,
+            physical_feature=None, solver_context=None, source_state=None,
+        ):
+            result = invoke_unified(
+                data, state, matches, base=base, qs=qs,
+                exploration_history=exploration_history,
+                restart_counter=restart_counter,
+                physical_feature=physical_feature,
+                solver_context=solver_context,
+                source_state=source_state,
+            )
+            return result.get("neighbor_scores", []) if isinstance(result, dict) else result
+
+        def unified_candidate_score(
+            data, state, matches, base=1.0, qs=None,
+            physical_feature=None, action_features=None,
+            action_feature_names=None, action_states=None,
+            solver_context=None,
+        ):
+            result = invoke_unified(
+                data, state, matches, base=base, qs=qs,
+                physical_feature=physical_feature,
+                solver_context=solver_context,
+                action_features=action_features,
+                action_feature_names=action_feature_names,
+                action_states=action_states,
+            )
+            return result.get("repair_scores", []) if isinstance(result, dict) else result
+
+        score_fn = unified_edge_score
+        score_fn._lelmin_repair_action_score = unified_candidate_score
+        score_fn._lelmin_action_aware = True
+        score_fn._lelmin_needs_action_states = True
+        score_fn._lelmin_exact_unified = True
+        score_fn._lelmin_unified_raw = invoke_unified
+        namespace.pop("score_repair_candidates", None)
+
+    compact_feature_score = namespace.get("score_repair_candidates")
+    if (code_str and not callable(score_fn)
+            and callable(compact_feature_score)):
+        # Compact policies expose one LLM-evolvable feature combiner.  The
+        # adapters below keep the historical framework contract while moving
+        # all physical feature construction outside the policy.
+        def compact_edge_score(
+            data, state, matches, base=1.0,
+            hot_counts=None, cold_counts=None, qs=None,
+            exploration_history=None, restart_counter=None,
+            physical_feature=None, solver_context=None, source_state=None,
+        ):
+            rows = ((physical_feature or {}).get("edge_quantities", [])
+                    if isinstance(physical_feature, dict) else [])
+            history_data = exploration_history if isinstance(exploration_history, dict) else {}
+            reference = history_data.get("_reference", {})
+            stagnation = reference.get(
+                "stagnation_steps", history_data.get("_stagnation", 0.0)
+            ) if isinstance(reference, dict) else history_data.get("_stagnation", 0.0)
+            recent = history_data.get("_recent_events", [])
+            raw = compact_feature_score(
+                rows or [{} for _ in matches],
+                phase=max(0.0, min(2.0, float(stagnation) / 12.0)),
+                history=max(0.0, float(stagnation)) + 0.25 * len(recent),
+                restart=(restart_counter or {}).get("count", 0.0)
+                if isinstance(restart_counter, dict) else 0.0,
+            )
+            return [float(base) + float(value)
+                    for value in list(raw)[:len(matches)]]
+
+        def compact_candidate_score(
+            data, state, matches, base=1.0, qs=None,
+            physical_feature=None, action_features=None,
+            action_feature_names=None, action_states=None,
+            solver_context=None,
+        ):
+            from .repair_potential import (
+                score_repair_candidates as physical_candidate_score,
+            )
+
+            names = list(action_feature_names or [])
+            rows = []
+            for row in action_features or []:
+                if isinstance(row, dict):
+                    rows.append(dict(row))
+                else:
+                    rows.append({name: value for name, value in zip(names, row)})
+            physical = physical_candidate_score(
+                data, state, matches, base=0.0,
+                physical_feature=physical_feature,
+                action_features=action_features,
+                action_feature_names=action_feature_names,
+                action_states=action_states,
+                solver_context=solver_context,
+            )
+            for row, value in zip(rows, physical):
+                row["physical_potential"] = float(value)
+            raw = compact_feature_score(rows)
+            return [float(base) + float(value) for value in raw]
+
+        score_fn = compact_edge_score
+        score_fn._lelmin_repair_action_score = compact_candidate_score
+        score_fn._lelmin_action_aware = True
+        score_fn._lelmin_needs_action_states = True
+        score_fn._lelmin_compact_unified = True
+        # Do not let the generic legacy branch replace the adapter with the
+        # compact function, whose intentionally simple signature is different.
+        namespace.pop("score_repair_candidates", None)
     if code_str and not callable(score_fn):
         raise ValueError("score code must define callable compute_neighbor_score")
+    if not callable(score_fn):
+        # The canonical SI-G physical-rule scorer is the target-blind default;
+        # the legacy simple scorer remains only as a last-resort fallback.
+        canonical_code = _canonical_hen_strategy_code()
+        if canonical_code:
+            namespace = compile_scoring_namespace(canonical_code, strict=False)
+            score_fn = namespace.get("compute_neighbor_score")
+            if not callable(score_fn):
+                raise ValueError(
+                    "canonical si_g strategy must define callable compute_neighbor_score"
+                )
+    if callable(score_fn):
+        check_hen_score_signature(score_fn)
+    # An explicit framework setting owns candidate evaluation independently of SI-G.
+    # Legacy combined scorers keep their original action path unchanged.
+    repair_policy = os.environ.get("LELMIN_HEN_REPAIR_ACTION_POLICY", "")
+    if repair_policy and repair_policy != "recovery_square":
+        raise ValueError("unknown repair action policy: " + repair_policy)
+    if (callable(score_fn)
+            and bool(code_str)
+            and os.environ.get("LELMIN_HEN_SINGLE_ACTION_SCORE") == "1"
+            and repair_policy == "recovery_square"
+            and not getattr(score_fn, "_lelmin_action_aware", False)):
+        from .repair_potential import score_repair_candidates
+        score_fn._lelmin_repair_action_score = score_repair_candidates
+        # Historical capability flags are also consumed by stage-beam generation.
+        score_fn._lelmin_action_aware = True
+        score_fn._lelmin_needs_action_states = True
     target_active_count = namespace.get("target_active_count")
     score_candidate_match = namespace.get("score_candidate_match")
     predict_stage = namespace.get("predict_stage")
+    repair_candidate_score = namespace.get("score_repair_candidates")
+    if (callable(score_fn) and bool(code_str)
+            and os.environ.get("LELMIN_HEN_SINGLE_ACTION_SCORE") == "1"
+            and repair_policy == "recovery_square"
+            and callable(repair_candidate_score)):
+        # An explicitly supplied candidate scorer is part of SI-G. It is only
+        # used in the isolated action-priority experiment; the default package
+        # keeps the historical physical repair scorer.
+        score_fn._lelmin_repair_action_score = repair_candidate_score
+        score_fn._lelmin_action_aware = True
+        score_fn._lelmin_needs_action_states = True
     return HENStrategyProgram(
         score_fn=score_fn if callable(score_fn) else default_compute_neighbor_score,
         target_active_count=target_active_count if callable(target_active_count) else None,
@@ -62,21 +422,39 @@ def compile_hen_strategy(code_str: str | None) -> HENStrategyProgram:
     )
 
 
+_canonical_hen_score_fn_cache: object | None = None
+
+
+def canonical_hen_score_fn():
+    """Return the canonical SI-G compute_neighbor_score (cached).
+
+    Repairs that run without an explicit strategy program (strategy=None) must
+    still score with the canonical target-blind SI-G scorer instead of the
+    legacy simple default.
+    """
+    global _canonical_hen_score_fn_cache
+    if _canonical_hen_score_fn_cache is None:
+        _canonical_hen_score_fn_cache = compile_hen_strategy(None).score_fn
+    return _canonical_hen_score_fn_cache
+
+
 def default_compute_neighbor_score(
     data,
     state,
     matches,
     base=1.0,
+    hot_counts=None,
+    cold_counts=None,
     qs=None,
     exploration_history=None,
     restart_counter=None,
     physical_feature=None,
-    **kwargs,
+    solver_context=None,
+    source_state=None,
 ):
-    del physical_feature
-    hot_counts, cold_counts = coverage_counts(data, state, matches)
-    reference_status = str(kwargs.get("reference_status") or "").lower()
-    structure_diagnostics = kwargs.get("structure_diagnostics") if isinstance(kwargs, dict) else None
+    reference = (exploration_history or {}).get("_reference", {})
+    reference_status = str(reference.get("status") or "").lower()
+    structure_diagnostics = reference.get("structure")
     if not isinstance(structure_diagnostics, dict):
         structure_diagnostics = {}
     missing_hot = set(str(x) for x in structure_diagnostics.get("missing_hot", []) or [])
@@ -94,7 +472,7 @@ def default_compute_neighbor_score(
             state,
             matches,
             qs=qvals,
-            max_stage=int(kwargs.get("max_stage") or 1),
+            max_stage=int(data[24]),
         )
     except Exception:
         transition_signals = [{} for _ in matches]
@@ -336,28 +714,19 @@ def _compute_destroy_scores(
         match_set,
         solver_context=solver_context,
     )
-    raw = score_fn(
-        data,
-        state,
-        match_set.matches,
-        base=1.0,
-        qs=match_set.qs,
-        exploration_history=exploration_history,
-        restart_counter=restart_counter,
-        reference_status=reference.get("status"),
-        reference_objective_type=reference.get("objective_type"),
-        reference_objective_value=reference.get("objective_value"),
-        reference_infeasibility_score=reference.get("infeasibility_score"),
-        structure_diagnostics=reference.get("structure"),
-        max_stage=match_set.max_stage,
-        match_set=match_set,
-        repair_name=repair_name,
-        physical_feature=pack_hen_public_physical_feature(physical_features),
-        physical_feature_names=HEN_PUBLIC_EDGE_FEATURE_NAMES,
-        physical_features=physical_features,
-        physical_quantities=unpack_hen_public_edge_quantities(physical_features),
-        solver_context=solver_context,
-    )
+    destroy_context = {}
+    if os.environ.get("LELMIN_HEN_SCORE_OWNERSHIP", "random").strip().lower() == "si_g_owns_physics":
+        from .physics import _thermal_state_proxy
+        proxy = _thermal_state_proxy(data, state, match_set)
+        destroy_context["delete_scores"] = list(proxy.get("delete_scores") or [])
+        destroy_context["add_scores"] = list(proxy.get("add_scores") or [])
+    raw = score_fn(data, state, match_set.matches, base=1.0, hot_counts=hot_counts, cold_counts=cold_counts, qs=match_set.qs, exploration_history=exploration_history, restart_counter=restart_counter, physical_feature=pack_hen_public_physical_feature(physical_features, destroy_context=destroy_context), solver_context=solver_context, source_state=state)
+    # Unified SI-G policies return a mapping containing separate pools.  The
+    # destroy phase consumes only the edge pool; passing the mapping directly
+    # to ``finite_scores`` would iterate over its string keys and silently
+    # replace every score with the default value.
+    if isinstance(raw, dict):
+        raw = raw.get("neighbor_scores", ())
     scores = finite_scores(raw, len(state), default=1.0)
     return scores
 
@@ -448,6 +817,11 @@ def _dynamic_adjust_destroy_scores(
     scores: list[float],
     exploration_history: dict[str, Any],
 ) -> tuple[list[float], dict[str, Any]]:
+    mode = os.environ.get("LELMIN_HEN_SCORE_OWNERSHIP", "legacy").strip().lower()
+    if mode in {"flat", "top3", "si_g_destroy_repair"}:
+        return list(scores), {"enabled": False, "history_owner": "si_g" if mode != "flat" else "none", "mode": mode}
+    if os.environ.get("LELMIN_HEN_SCORE_OWNS_HISTORY") == "1":
+        return list(scores), {"enabled": False, "history_owner": "score"}
     if not _dynamic_destroy_enabled():
         return scores, {"enabled": False}
     stats = _dynamic_destroy_stats(exploration_history)
@@ -522,7 +896,20 @@ def _select_diverse_destroy_set(
     target_count: int,
     exploration_history: dict[str, Any],
 ) -> tuple[list[int], dict[str, Any]]:
+    mode = os.environ.get("LELMIN_HEN_SCORE_OWNERSHIP", "legacy").strip().lower()
+    if mode in {"flat", "top3", "si_g_destroy_repair"}:
+        target = max(1, min(int(target_count), len(active)))
+        selected = sorted(active, key=lambda i: (-float(scores[i]), int(i)))[:target]
+        return sorted(selected), {"enabled": False, "history_owner": "si_g" if mode != "flat" else "none", "mode": "score_top_k", "target_count": target, "candidate_sets": 1}
+    if os.environ.get("LELMIN_HEN_SCORE_OWNS_HISTORY") == "1":
+        target = max(1, min(int(target_count), len(active)))
+        selected = sorted(active, key=lambda i: float(scores[i]), reverse=True)[:target]
+        return sorted(selected), {"enabled": False, "history_owner": "score", "mode": "score_top_k", "target_count": target, "candidate_sets": 1}
     target = max(1, min(int(target_count), len(active)))
+    if os.environ.get("LELMIN_HEN_RANK_SAMPLING", "0") == "1":
+        from .rank_sampling import sample_ranked_subset
+        selected = sample_ranked_subset(active, scores, target)
+        return selected, {"enabled": True, "mode": "rank_sampling", "target_count": target}
     ranked = sorted(active, key=lambda i: float(scores[i]), reverse=True)
     baseline = tuple(sorted(ranked[:target]))
     if not _dynamic_destroy_enabled() or len(active) <= target:

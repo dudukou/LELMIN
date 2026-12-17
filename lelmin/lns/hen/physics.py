@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import inspect
 import math
 import os
 import random
+import warnings
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
@@ -12,6 +14,7 @@ from typing import Any, Callable, Sequence
 from ...profiles import HENMatchSet, Match
 from ..common import finite_scores, state_key
 
+from .bundle_scoring import checked_joint_scores
 from .types import (
     HEN_ACTION_FEATURE_NAMES,
     HEN_PUBLIC_EDGE_FEATURE_NAMES,
@@ -129,6 +132,7 @@ def _build_hen_solve_context(
         "tac": float(result["tac"]) if result.get("tac") is not None else None,
         "solver": result.get("solver"),
         "actual_q": actual_q,
+        "exchangers": result.get("exchangers", []),
         "actual_area": actual_area,
         "actual_lmtd": actual_lmtd,
         "actual_dt_min": actual_dt_min,
@@ -144,6 +148,7 @@ def _build_hen_solve_context(
         "active_count": int(active_count),
         "fixed_cost_pressure": max(0.0, float(active_count - nmin)) / max(1.0, float(nmin)),
         "detail_edge_count": int(sum(value > 0.0 for value in actual_q)),
+        "stream_temp": dict(result.get("stream_temp") or {}),
     }
 
 
@@ -493,6 +498,15 @@ def _hen_action_features(
                 ),
             )
         )
+    if os.environ.get("LELMIN_HEN_SINGLE_ACTION_SCORE", "0") == "1":
+        transition = dict(transition)
+        actual_q = context.get("actual_q", [])
+        actual_area = context.get("actual_area", [])
+        transition["removed_actual_q"] = sum(max(0.0, float(actual_q[i])) for i in removed if i < len(actual_q))
+        transition["removed_area"] = sum(max(0.0, float(actual_area[i])) for i in removed if i < len(actual_area))
+        transition["active_delta"] = len(added) - len(removed)
+        transition["process_delta"] = sum(_edge_kind(match_set.matches[i]) == "process" for i in added) - sum(_edge_kind(match_set.matches[i]) == "process" for i in removed)
+        transition["utility_delta"] = transition["active_delta"] - transition["process_delta"]
     released_q = max(0.0, float(transition.get("removed_actual_q", 0.0) or 0.0))
     retained_stage_changes = [
         index
@@ -599,6 +613,15 @@ def _hen_action_features(
     ]
 
 
+def _action_feature_mapping(features):
+    """Map the stable feature vector to its public names."""
+    if isinstance(features, dict):
+        return dict(features)
+    if len(features) != len(HEN_ACTION_FEATURE_NAMES):
+        raise ValueError("HEN action feature vector has the wrong length")
+    return dict(zip(HEN_ACTION_FEATURE_NAMES, features))
+
+
 def _rank_hen_action_rows(
     data: tuple[Any, ...],
     source: Sequence[int],
@@ -606,6 +629,7 @@ def _rank_hen_action_rows(
     rows: Sequence[dict[str, Any]],
     solver_context: dict[str, Any] | None,
     score_fn: Callable | None = None,
+    physical_feature: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     unified_enabled = bool(
         callable(score_fn) and getattr(score_fn, "_lelmin_action_aware", False)
@@ -617,39 +641,104 @@ def _rank_hen_action_rows(
         transition = row.get("physical_transition") or {}
         removed = transition.get("removed_edges", []) or []
         added = transition.get("added_edges", []) or []
-        if 1 <= len(removed) <= 2 and 1 <= len(added) <= 2:
+        if os.environ.get("LELMIN_HEN_SINGLE_ACTION_SCORE", "0") == "1" or (1 <= len(removed) <= 2 and 1 <= len(added) <= 2):
             eligible.append((baseline_rank, row))
     if not eligible:
         return []
     try:
         profiles = _thermal_edge_profiles(data, match_set)
         feature_rows = [
-            _hen_action_features(
-                data,
-                source,
-                row,
-                match_set,
-                solver_context,
-                profiles,
-                baseline_rank,
-                len(rows),
-            )
+            row.get("_si_g_cached_features") or _hen_action_features(
+                data, source, row, match_set, solver_context, profiles,
+                baseline_rank, len(rows))
             for baseline_rank, row in eligible
         ]
-    except Exception:
+    except Exception as exc:
+        warnings.warn(f"HEN action features unavailable: {exc}", RuntimeWarning, stacklevel=2)
         return []
 
     try:
-        raw = score_fn(
-            data,
-            list(source),
-            match_set.matches,
-            base=0.0,
-            qs=match_set.qs,
-            action_features=feature_rows,
-            action_feature_names=HEN_ACTION_FEATURE_NAMES,
-            solver_context=solver_context,
+        if physical_feature is None and profiles:
+            physical_feature = pack_hen_public_physical_feature(
+                build_hen_public_edge_features(
+                    data, source, match_set, physical_profiles=profiles, solver_context=solver_context
+                )
+            )
+        if physical_feature is not None and len(physical_feature.get("edge_quantities", ())) != len(match_set.matches):
+            raise ValueError("Rank input must contain one physical row per edge")
+        raw_unified = getattr(score_fn, "_lelmin_unified_raw", None)
+        if callable(raw_unified):
+            # Exercise the exact unified SI-G contract for action ranking.  A
+            # candidate bundle is passed in the same call as action features
+            # and action states; the returned joint score is the authoritative
+            # priority for the complete candidate.
+            bundle_repairs = []
+            bundle_destroys = []
+            for index, (_, row) in enumerate(eligible):
+                transition = row.get("physical_transition") or {}
+                dropped = transition.get("removed_edges")
+                if dropped is None:
+                    dropped = [e for e, (prev, nxt) in enumerate(zip(source, row["state"]))
+                               if int(prev) > 0 and int(nxt) <= 0]
+                dropped = list(dropped)
+                bundle_destroys.append({"destroy_id": index, "dropped": dropped})
+                bundle_repairs.append({
+                    "destroy_id": index,
+                    "state": list(row["state"]),
+                    "features": _action_feature_mapping(
+                        row.get("_si_g_cached_features") or feature_rows[index]
+                    ),
+                })
+            bundle = {
+                "matches": match_set.matches,
+                "qs": match_set.qs,
+                "destroy_actions": bundle_destroys,
+                "repair_actions": bundle_repairs,
+                "action_feature_names": HEN_ACTION_FEATURE_NAMES,
+            }
+            raw_bundle = raw_unified(
+                data, list(source), match_set.matches, base=0.0,
+                qs=match_set.qs, physical_feature=physical_feature,
+                solver_context=solver_context, source_state=source,
+                action_features=[row["features"] for row in bundle_repairs],
+                action_feature_names=HEN_ACTION_FEATURE_NAMES,
+                action_states=[row["state"] for row in bundle_repairs],
+                candidate_bundle=bundle,
+            )
+            if isinstance(raw_bundle, dict):
+                pairs = checked_joint_scores(
+                    raw_bundle.get("joint_scores", []), [r["destroy_id"] for r in bundle_repairs]
+                )
+                rank_scores = [
+                    pairs[index][2] if pairs else float(value)
+                    for index, value in enumerate(raw_bundle.get("repair_scores", []))
+                ]
+                if len(rank_scores) == len(eligible):
+                    if not all(math.isfinite(float(value)) for value in rank_scores):
+                        raise ValueError("unified action score returned a non-finite value")
+                    ranked = []
+                    for (_, row), score in zip(eligible, rank_scores):
+                        row["unified_action_score"] = float(score)
+                        ranked.append(row)
+                    ranked.sort(key=lambda row: (-float(row.get("unified_action_score", 0.0)), state_key(row["state"])))
+                    return ranked
+
+        repair_score_fn = getattr(score_fn, "_lelmin_repair_action_score", None)
+        if not callable(repair_score_fn):
+            repair_score_fn = score_fn
+        # Some legacy repair functions predate the physical_feature argument.
+        inputs = dict(
+            base=0.0, qs=match_set.qs, action_features=feature_rows,
+            action_feature_names=HEN_ACTION_FEATURE_NAMES, solver_context=solver_context,
         )
+        parameters = inspect.signature(repair_score_fn).parameters
+        if "physical_feature" in parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()
+        ):
+            inputs["physical_feature"] = physical_feature
+        if getattr(score_fn, "_lelmin_needs_action_states", False):
+            inputs["action_states"] = [list(row["state"]) for _, row in eligible]
+        raw = repair_score_fn(data, list(source), match_set.matches, **inputs)
         if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
             raise TypeError("action-aware score must return a sequence")
         if len(raw) != len(eligible):
@@ -657,7 +746,8 @@ def _rank_hen_action_rows(
         rank_scores = [float(value) for value in raw]
         if not all(math.isfinite(value) for value in rank_scores):
             raise ValueError("action-aware score returned a non-finite value")
-    except Exception:
+    except Exception as exc:
+        warnings.warn(f"HEN action scoring failed: {exc}", RuntimeWarning, stacklevel=2)
         return []
     ranked: list[dict[str, Any]] = []
     for (_, row), score in zip(eligible, rank_scores):

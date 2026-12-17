@@ -27,7 +27,7 @@ from ..physics import (
 )
 
 from ..strategy import (
-    default_compute_neighbor_score,
+    canonical_hen_score_fn,
 )
 
 from .foundation import (
@@ -108,7 +108,7 @@ def _build_split_merge_candidates(
         return [(value - low) / span for value in finite]
 
     normalized_scores = normalize(edge_scores)
-    score_fn = strategy.score_fn if strategy is not None else default_compute_neighbor_score
+    score_fn = strategy.score_fn if strategy is not None else canonical_hen_score_fn()
     conditional_score_cache: dict[tuple[int, ...], list[float]] = {}
 
     def conditional_add_scores(removed: Sequence[int]) -> list[float]:
@@ -135,30 +135,7 @@ def _build_split_merge_candidates(
             )
             hot_counts, cold_counts = coverage_counts(data, local, match_set.matches)
             raw = finite_scores(
-                score_fn(
-                    data,
-                    local,
-                    match_set.matches,
-                    base=1.0,
-                    hot_counts=hot_counts,
-                    cold_counts=cold_counts,
-                    qs=match_set.qs,
-                    exploration_history=history,
-                    restart_counter=restart_counter or {"count": 0},
-                    max_stage=max_stage,
-                    match_set=match_set,
-                    repair_name="split_merge",
-                    source_state=source,
-                    destroy_context=local_context,
-                    physical_feature=pack_hen_public_physical_feature(
-                        features,
-                        destroy_context=local_context,
-                    ),
-                    physical_feature_names=HEN_PUBLIC_EDGE_FEATURE_NAMES,
-                    physical_features=features,
-                    physical_quantities=unpack_hen_public_edge_quantities(features),
-                    solver_context=solved,
-                ),
+                score_fn(data, local, match_set.matches, base=1.0, hot_counts=hot_counts, cold_counts=cold_counts, qs=match_set.qs, exploration_history=history, restart_counter=restart_counter or {'count': 0}, source_state=source, physical_feature=pack_hen_public_physical_feature(features, destroy_context=local_context), solver_context=solved),
                 len(source),
                 default=0.0,
             )

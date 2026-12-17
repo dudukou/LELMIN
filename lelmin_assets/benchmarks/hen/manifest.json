@@ -1,0 +1,48 @@
+{
+  "schema_version": 2,
+  "problem": "hen",
+  "objective_sense": "minimize",
+  "objective_name": "strict_lmtd_tac",
+  "instance_source": "lelmin/problems/hen/instances.py",
+  "instances": [
+    "example1",
+    "example2",
+    "example3",
+    "example4",
+    "example5",
+    "example6",
+    "example7",
+    "example8",
+    "example9",
+    "example10"
+  ],
+  "initial_states": "../../configs/initial_states.json",
+  "bks": {
+    "example7": "bks/example7.json",
+    "example8": "bks/example8.json",
+    "example9": "bks/example9.json",
+    "example10": "bks/example10.json"
+  },
+  "default_dataset": "corrected",
+  "unchanged_instances": [
+    "example1",
+    "example2",
+    "example3",
+    "example4",
+    "example5",
+    "example6",
+    "example7"
+  ],
+  "examples_8_to_10": {
+    "corrected": "Corrected inputs with EMAT 1 K. The figures come from separate searches.",
+    "historical": "Input variants used in the original comparisons and ablations."
+  },
+  "corrected_csv": "corrected/networks.csv",
+  "historical_initial_states": "historical/initial_states.json",
+  "historical_bks": {
+    "example7": "bks/example7.json",
+    "example8": "historical/bks/example8.json",
+    "example9": "historical/bks/example9.json",
+    "example10": "historical/bks/example10.json"
+  }
+}

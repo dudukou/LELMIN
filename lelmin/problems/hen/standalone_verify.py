@@ -1,41 +1,16 @@
-"""Fixed-solution verifier for HEN standalone records.
-
-This module verifies a completed HEN solution instead of re-solving the
-continuous subproblem.  It accepts a fixed structure/state plus heat loads,
-recomputes stream temperatures, exchanger areas, TAC, and constraint residuals
-under the data in `instances.py`.
-"""
+"""Check SWS heat balances, non-isothermal mixing, terminal utilities and TAC."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import math
-import os
-import sys
 from collections import defaultdict
-from itertools import chain
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, Union
 
 
-_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
-if _THIS_DIR not in sys.path:
-    sys.path.append(_THIS_DIR)
-
-try:
-    from .instances import example
-    from .thermodynamics import (
-        ThermodynamicDomainError,
-        countercurrent_deltas,
-        lmtd,
-    )
-except ImportError:  # pragma: no cover - script-style fallback
-    from instances import example  # type: ignore
-    from thermodynamics import (  # type: ignore
-        ThermodynamicDomainError,
-        countercurrent_deltas,
-        lmtd,
-    )
+from .instances import example
+from .thermodynamics import ThermodynamicDomainError, countercurrent_deltas, lmtd
 
 
 Pair = Tuple[str, str]
@@ -219,23 +194,25 @@ class FixedHENVerifier:
         q: Mapping[Pair, float],
         recorded_exchangers: Any = None,
         q_tol: float = 1e-7,
+        emat_tol: float = 1e-4,
     ) -> None:
         self.data = data
         self.structure = dict(structure)
         self.q = {pair: float(value) for pair, value in q.items()}
         self.recorded_exchangers = list(recorded_exchangers or [])
         self.q_tol = q_tol
+        if not math.isfinite(emat_tol) or emat_tol < 0:
+            raise ValueError("emat_tol must be finite and nonnegative")
+        self.emat_tol = emat_tol
         self.zh, self.zc, self.zhu, self.zcu = self.compress(self.structure)
-        self.q_idx = {
-            pair: idx
-            for idx, pair in enumerate(chain(self.zh.keys(), self.zhu.keys(), self.zcu.keys()))
-        }
         self.gather_split = self.gather()
         self.stream_temp = self.stream_temperature()
         self.recorded_area_errors: List[float] = []
         self.recorded_delta_errors: List[float] = []
         self.recorded_q_errors: List[float] = []
-        self.recorded_endpoint_layout_issues: List[str] = []
+        self.errors: list[str] = []
+        self.max_flow_error = 0.0
+        self.max_branch_error = 0.0
 
     @staticmethod
     def compress(struct: Mapping[Pair, int]) -> Tuple[Dict[Pair, int], Dict[Pair, int], Dict[Pair, int], Dict[Pair, int]]:
@@ -300,201 +277,152 @@ class FixedHENVerifier:
                 st[c].append(st[c][-1] - duty / self.data.fc[c])
         return st
 
-    def _delta_and_area(self, pair: Pair, q_val: float) -> Dict[str, float]:
-        h, c = pair
-        if h == "HU":
-            left = self.data.thuin - self.stream_temp[c][0]
-            right = self.data.thuout - self.stream_temp[c][1]
-            overall_resistance = 1 / self.data.hhu + 1 / self.data.hc[c]
-            hot_in = float(self.data.thuin)
-            hot_out = float(self.data.thuout)
-            cold_in = float(self.stream_temp[c][0])
-            cold_out = float(self.stream_temp[c][1])
-        elif c == "CU":
-            left = self.stream_temp[h][-2] - self.data.tcuout
-            right = self.stream_temp[h][-1] - self.data.tcuin
-            overall_resistance = 1 / self.data.hh[h] + 1 / self.data.hcu
-            hot_in = float(self.stream_temp[h][-2])
-            hot_out = float(self.stream_temp[h][-1])
-            cold_in = float(self.data.tcuin)
-            cold_out = float(self.data.tcuout)
-        else:
-            left = self.stream_temp[h][self.zh[h, c]] - self.stream_temp[c][self.zc[c, h]]
-            right = self.stream_temp[h][self.zh[h, c] + 1] - self.stream_temp[c][self.zc[c, h] + 1]
-            overall_resistance = 1 / self.data.hh[h] + 1 / self.data.hc[c]
-            hot_in = float(self.stream_temp[h][self.zh[h, c]])
-            hot_out = float(self.stream_temp[h][self.zh[h, c] + 1])
-            cold_in = float(self.stream_temp[c][self.zc[c, h]])
-            cold_out = float(self.stream_temp[c][self.zc[c, h] + 1])
+    def allocate_branches(self):
+        """Construct a feasible split at fixed duties for ranking repair candidates."""
+        d = self.data
+        groups = defaultdict(list)
+        rows = []
+        for (h, c), k in self.structure.items():
+            q = self.q.get((h, c), 0.)
+            row = dict(hot=h, cold=c, q=q)
+            rows.append(row)
+            if h == "HU" or c == "CU":
+                continue
+            hi = self.stream_temp[h][self.zh[h, c]]
+            ci = self.stream_temp[c][self.zc[c, h] + 1]
+            # Both branches need at least Q/(Th,in - Tc,in - EMAT) kW/K.
+            margin = hi - ci - d.EMAT
+            if margin <= 0 or q <= 0:
+                return
+            for stream in (h, c):
+                groups[stream, k].append((row, q / margin))
+        for (stream, _), members in groups.items():
+            if len(members) == 1:
+                continue
+            hot = stream in d.fh
+            total = (d.fh if hot else d.fc)[stream]
+            spare = total - sum(required for _, required in members)
+            if spare < -1e-8:
+                return
+            duty = sum(row["q"] for row, _ in members)
+            key = "hot_branch_cp" if hot else "cold_branch_cp"
+            for row, required in members:
+                row[key] = required + spare * row["q"] / duty
+        self.recorded_exchangers = rows
 
-        try:
-            delta = lmtd(left, right)
-        except ThermodynamicDomainError:
-            lmtd_value = float("nan")
-            area = float("nan")
-        else:
-            lmtd_value = delta
-            area = overall_resistance * q_val / delta
+    def _branch_flows(self, records):
+        """Use branch heat-capacity rates, or infer them from recorded temperatures."""
+        flows = {}
+        groups = defaultdict(list)
+        for pair, stage in self.structure.items():
+            h, c = pair
+            for side, stream in (("hot", h), ("cold", c)):
+                if stream not in ("HU", "CU"):
+                    level = 0 if h == "HU" or c == "CU" else stage
+                    groups[stream, level].append((pair, side))
 
-        return {
-            "left_delta": float(left),
-            "right_delta": float(right),
-            "lmtd": float(lmtd_value),
-            "area": float(area),
-            "hot_in": hot_in,
-            "hot_out": hot_out,
-            "cold_in": cold_in,
-            "cold_out": cold_out,
-        }
+        for (stream, level), members in groups.items():
+            total = (self.data.fh if stream in self.data.fh else self.data.fc)[stream]
+            duty = sum(self.q.get(pair, 0.0) for pair, _ in members)
+            used = 0.0
+            for pair, side in members:
+                row = records.get(pair, {})
+                q = self.q.get(pair, 0.0)
+                flow = row.get(side + "_branch_cp")
+                fraction = row.get(side + "_fraction")
+                if flow is None and fraction is not None:
+                    flow = total * float(fraction)
+                if flow is None:
+                    start, end = row.get(side + "_in"), row.get(side + "_out")
+                    if start is not None and end is not None and float(start) != float(end):
+                        flow = q / abs(float(start) - float(end))
+                    else:
+                        # Duty-only records describe a common branch outlet.
+                        flow = total * q / duty if duty > 0 else 0.0
+                flow = float(flow)
+                if not math.isfinite(flow) or flow <= 0:
+                    self.errors.append(f"Invalid branch flow at {pair}")
+                    flow = total
+                if fraction is not None and not math.isclose(flow / total, float(fraction), abs_tol=1e-8):
+                    self.errors.append(f"Inconsistent fraction at {pair}")
+                flows[pair, side] = flow
+                used += flow
+            error = abs(used - total)
+            self.max_flow_error = max(self.max_flow_error, error)
+            # Endpoint-only records have rounding error in the inferred branch rates.
+            explicit = any(records.get(p, {}).get(side + "_branch_cp") is not None
+                           for p, side in members)
+            if error > (1e-7 if explicit else 1e-5):
+                self.errors.append(f"Flow imbalance at {stream}, stage {level}")
+        return flows
 
     def exchanger_details(self) -> List[Dict[str, Any]]:
-        if self.recorded_exchangers:
-            self.recorded_area_errors = []
-            self.recorded_delta_errors = []
-            self.recorded_q_errors = []
-            self.recorded_endpoint_layout_issues = []
-            details = []
-            for item in self.recorded_exchangers:
-                if not isinstance(item, Mapping):
-                    continue
-                h = str(item["hot"])
-                c = str(item["cold"])
-                pair = (h, c)
-                q_val = float(item.get("q", item.get("Q", self.q.get(pair, 0.0))))
-                if abs(q_val) <= self.q_tol:
-                    continue
-                if pair not in self.structure:
-                    continue
-
-                endpoint_keys = (
-                    ("hot_in", "Th_in"),
-                    ("hot_out", "Th_out"),
-                    ("cold_in", "Tc_in"),
-                    ("cold_out", "Tc_out"),
-                )
-                endpoints: List[float] = []
-                for primary, alternate in endpoint_keys:
-                    raw = item.get(primary, item.get(alternate))
-                    if raw is None:
-                        endpoints = []
-                        break
-                    endpoints.append(float(raw))
-                if endpoints:
-                    hot_in, hot_out, cold_in, cold_out = endpoints
-                    standard_left, standard_right = countercurrent_deltas(
-                        hot_in,
-                        hot_out,
-                        cold_in,
-                        cold_out,
-                    )
-                    legacy_left = hot_in - cold_in
-                    legacy_right = hot_out - cold_out
-                    recorded_left = item.get("left_delta", item.get("DT1"))
-                    recorded_right = item.get("right_delta", item.get("DT2"))
-                    if recorded_left is not None and recorded_right is not None:
-                        standard_error = abs(float(recorded_left) - standard_left) + abs(
-                            float(recorded_right) - standard_right
-                        )
-                        legacy_error = abs(float(recorded_left) - legacy_left) + abs(
-                            float(recorded_right) - legacy_right
-                        )
-                    else:
-                        standard_error = 0.0
-                        legacy_error = float("inf")
-                    if legacy_error + 1e-8 < standard_error:
-                        left, right = legacy_left, legacy_right
-                        cold_in, cold_out = cold_out, cold_in
-                        endpoint_layout = "legacy_cold_endpoints_swapped"
-                        self.recorded_endpoint_layout_issues.append(_pair_to_key(pair))
-                    else:
-                        left, right = standard_left, standard_right
-                        endpoint_layout = "countercurrent"
-                else:
-                    physical = self._delta_and_area(pair, q_val)
-                    left = physical["left_delta"]
-                    right = physical["right_delta"]
-                    hot_in = physical["hot_in"]
-                    hot_out = physical["hot_out"]
-                    cold_in = physical["cold_in"]
-                    cold_out = physical["cold_out"]
-                    endpoint_layout = "recomputed_from_network"
-
-                if h == "HU":
-                    resistance = 1.0 / self.data.hhu + 1.0 / self.data.hc[c]
-                elif c == "CU":
-                    resistance = 1.0 / self.data.hh[h] + 1.0 / self.data.hcu
-                else:
-                    resistance = 1.0 / self.data.hh[h] + 1.0 / self.data.hc[c]
-                try:
-                    delta = lmtd(left, right)
-                    area = resistance * q_val / delta
-                except ThermodynamicDomainError:
-                    delta = float("nan")
-                    area = float("nan")
-
-                recorded_left = item.get("left_delta", item.get("DT1"))
-                recorded_right = item.get("right_delta", item.get("DT2"))
-                if recorded_left is not None:
-                    self.recorded_delta_errors.append(abs(float(recorded_left) - left))
-                if recorded_right is not None:
-                    self.recorded_delta_errors.append(abs(float(recorded_right) - right))
-                if item.get("area") is not None and math.isfinite(area):
-                    self.recorded_area_errors.append(abs(float(item["area"]) - area))
-                if pair in self.q:
-                    self.recorded_q_errors.append(abs(float(self.q[pair]) - q_val))
-
-                stage_raw = item.get("stage", self.structure.get(pair))
-                stage = None if h == "HU" or c == "CU" else int(stage_raw)
-                details.append(
-                    {
-                        "hot": h,
-                        "cold": c,
-                        "stage": stage,
-                        "q": q_val,
-                        "area": area,
-                        "left_delta": left,
-                        "right_delta": right,
-                        "lmtd": float(delta),
-                        "hot_in": hot_in,
-                        "hot_out": hot_out,
-                        "cold_in": cold_in,
-                        "cold_out": cold_out,
-                        "emat_violation": left + 1e-7 < self.data.EMAT or right + 1e-7 < self.data.EMAT,
-                        "source": "recomputed_from_recorded_endpoints",
-                        "endpoint_layout": endpoint_layout,
-                    }
-                )
-            details.sort(key=lambda x: (x["hot"] == "HU", x["cold"] == "CU", x["hot"], x["cold"]))
-            return details
-
-        details: List[Dict[str, Any]] = []
-        for pair, q_val in self.q.items():
-            if abs(q_val) <= self.q_tol:
-                continue
-            if pair not in self.structure:
-                continue
-            detail = self._delta_and_area(pair, q_val)
+        records = {(e["hot"], e["cold"]): e for e in self.recorded_exchangers}
+        if self.recorded_exchangers and (len(records) != len(self.recorded_exchangers)
+                        or records.keys() != self.structure.keys()):
+            self.errors.append("Exchanger list does not match the structure")
+        flows = self._branch_flows(records)
+        d = self.data
+        details = []
+        for pair, encoded_stage in self.structure.items():
             h, c = pair
-            details.append(
-                {
-                    "hot": h,
-                    "cold": c,
-                    "stage": None if h == "HU" or c == "CU" else int(self.structure[pair]),
-                    "q": float(q_val),
-                    "area": detail["area"],
-                    "left_delta": detail["left_delta"],
-                    "right_delta": detail["right_delta"],
-                    "lmtd": detail["lmtd"],
-                    "hot_in": detail["hot_in"],
-                    "hot_out": detail["hot_out"],
-                    "cold_in": detail["cold_in"],
-                    "cold_out": detail["cold_out"],
-                    "emat_violation": (
-                        detail["left_delta"] + 1e-7 < self.data.EMAT
-                        or detail["right_delta"] + 1e-7 < self.data.EMAT
-                    ),
-                }
+            q = self.q.get(pair, 0.0)
+            if not math.isfinite(q) or q <= self.q_tol:
+                self.errors.append(f"Invalid heat duty at {pair}")
+                continue
+            row = records.get(pair, {})
+            stage = None if h == "HU" or c == "CU" else encoded_stage
+            if row.get("stage", stage) != stage:
+                self.errors.append(f"Incorrect exchanger stage at {pair}")
+            fh, fc = flows.get((pair, "hot")), flows.get((pair, "cold"))
+            if h == "HU":
+                hi, ho = d.thuin, d.thuout
+            else:
+                hi = self.stream_temp[h][-2 if c == "CU" else self.zh[h, c]]
+                ho = hi - q / fh
+            if c == "CU":
+                ci, co = d.tcuin, d.tcuout
+            else:
+                ci = self.stream_temp[c][1 if h == "HU" else self.zc[c, h] + 1]
+                co = ci + q / fc
+            ends = {}
+            explicit = any(row.get(side + "_branch_cp") is not None for side in ("hot", "cold"))
+            for key, value in zip(("hot_in", "hot_out", "cold_in", "cold_out"), (hi, ho, ci, co)):
+                recorded = float(row.get(key, value))
+                error = abs(recorded - value)
+                if not math.isfinite(recorded) or error > (1e-7 if explicit else 1e-5):
+                    self.errors.append(f"Invalid {key} at {pair}")
+                    recorded = value
+                self.max_branch_error = max(self.max_branch_error, error)
+                ends[key] = value if explicit else recorded
+            left, right = countercurrent_deltas(**ends)
+            resistance = 1 / (d.hhu if h == "HU" else d.hh[h]) + 1 / (d.hcu if c == "CU" else d.hc[c])
+            try:
+                delta = lmtd(left, right)
+                area = q * resistance / delta
+            except ThermodynamicDomainError:
+                delta = area = float("nan")
+            for key, value, errors in (
+                ("q", q, self.recorded_q_errors), ("area", area, self.recorded_area_errors),
+                ("left_delta", left, self.recorded_delta_errors),
+                ("right_delta", right, self.recorded_delta_errors),
+            ):
+                if row.get(key) is not None:
+                    error = abs(float(row[key]) - value)
+                    errors.append(error if math.isfinite(error) else math.inf)
+            detail = dict(
+                hot=h, cold=c, stage=stage, q=q, area=area, lmtd=delta, **ends,
+                left_delta=left, right_delta=right,
+                emat_violation=min(left, right) + self.emat_tol < d.EMAT,
             )
+            # Preserve the precision of records supplied with temperatures alone.
+            if explicit or "hot_in" not in row:
+                detail.update(
+                    hot_branch_cp=fh, cold_branch_cp=fc,
+                    hot_fraction=fh / d.fh[h] if fh is not None else None,
+                    cold_fraction=fc / d.fc[c] if fc is not None else None,
+                )
+            details.append(detail)
         details.sort(key=lambda x: (x["hot"] == "HU", x["cold"] == "CU", x["hot"], x["cold"]))
         return details
 
@@ -595,7 +523,9 @@ class FixedHENVerifier:
         ]
         tac_error = None if expected_tac is None else float(tac_value - expected_tac)
         feasible = (
-            not zero_q_pairs
+            not self.errors
+            and math.isfinite(tac_value)
+            and not zero_q_pairs
             and not missing_q_pairs
             and not q_not_in_structure
             and not bad_delta
@@ -610,7 +540,15 @@ class FixedHENVerifier:
         )
 
         return {
-            "feasible": feasible,
+            "feasible": feasible and record_consistent,
+            "max_branch_cp_error": self.max_flow_error,
+            "max_branch_temperature_error": self.max_branch_error,
+            "branch_errors": self.errors,
+            "emat_tolerance": self.emat_tol,
+            "max_emat_violation": max([0.0] + [
+                self.data.EMAT - item[side]
+                for item in details for side in ("left_delta", "right_delta")
+            ]),
             "tac": tac_value,
             "expected_tac": expected_tac,
             "tac_error": tac_error,
@@ -627,8 +565,7 @@ class FixedHENVerifier:
             "max_recorded_area_error": max_recorded_area_error,
             "max_recorded_delta_error": max_recorded_delta_error,
             "max_recorded_q_error": max_recorded_q_error,
-            "record_consistent": record_consistent,
-            "recorded_endpoint_layout_issues": self.recorded_endpoint_layout_issues,
+            "record_consistent": record_consistent and not self.errors,
             "heat_balance_errors": heat_errors,
             "endpoint_errors": endpoint_errors,
             "stream_temp": self.stream_temp,
@@ -646,6 +583,8 @@ def verify_fixed_solution(
     expected_tac: Optional[float] = None,
     recorded_stream_temp: Optional[Mapping[str, Iterable[float]]] = None,
     q_tol: float = 1e-7,
+    emat_tol: float = 1e-4,
+    allocate_branches: bool = False,
 ) -> Dict[str, Any]:
     data = UnpackData(example().data(example_id))
     if structure is None:
@@ -659,7 +598,9 @@ def verify_fixed_solution(
         structure_map = _normalize_structure(structure)
 
     q_map = _normalize_q(q if q is not None else exchangers)
-    verifier = FixedHENVerifier(data, structure_map, q_map, recorded_exchangers=exchangers, q_tol=q_tol)
+    verifier = FixedHENVerifier(data, structure_map, q_map, recorded_exchangers=exchangers, q_tol=q_tol, emat_tol=emat_tol)
+    if allocate_branches and not exchangers:
+        verifier.allocate_branches()
     result = verifier.verify(expected_tac=expected_tac, recorded_stream_temp=recorded_stream_temp)
     result["example_id"] = str(example_id)
     state_vector = None if state is None else _decode_state(state, _columns(data), data.Stage_Num)
@@ -708,6 +649,7 @@ def verify_solution_record(record: Mapping[str, Any]) -> Dict[str, Any]:
             record.get("stream_temperatures"),
         ),
         q_tol=float(record.get("q_tol", 1e-7)),
+        emat_tol=float(record.get("emat_tol", 1e-4)),
     )
 
 

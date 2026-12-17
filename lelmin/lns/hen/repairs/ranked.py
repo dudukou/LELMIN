@@ -25,7 +25,7 @@ from ..physics import (
 
 from ..strategy import (
     _current_repair_name,
-    default_compute_neighbor_score,
+    canonical_hen_score_fn,
 )
 
 
@@ -61,7 +61,7 @@ def _build_score_ranked_action_candidates(
     solved = _valid_hen_solve_context(
         history.get("_solver_context"), source, len(match_set.matches)
     )
-    score_fn = strategy.score_fn if strategy is not None else default_compute_neighbor_score
+    score_fn = strategy.score_fn if strategy is not None else canonical_hen_score_fn()
     try:
         remove_set_limit = int(os.environ.get("LELMIN_HEN_ACTION_SCORE_REMOVE_SETS", "24"))
     except ValueError:
@@ -110,30 +110,7 @@ def _build_score_ranked_action_candidates(
         )
         hot_counts, cold_counts = coverage_counts(data, local, match_set.matches)
         return finite_scores(
-            score_fn(
-                data,
-                list(local),
-                match_set.matches,
-                base=1.0,
-                hot_counts=hot_counts,
-                cold_counts=cold_counts,
-                qs=match_set.qs,
-                exploration_history=history,
-                restart_counter=restart_counter or {"count": 0},
-                max_stage=max_stage,
-                match_set=match_set,
-                repair_name=_current_repair_name() or "topology_stage",
-                source_state=source,
-                destroy_context=local_context,
-                physical_feature=pack_hen_public_physical_feature(
-                    features,
-                    destroy_context=local_context,
-                ),
-                physical_feature_names=HEN_PUBLIC_EDGE_FEATURE_NAMES,
-                physical_features=features,
-                physical_quantities=unpack_hen_public_edge_quantities(features),
-                solver_context=solved,
-            ),
+            score_fn(data, list(local), match_set.matches, base=1.0, hot_counts=hot_counts, cold_counts=cold_counts, qs=match_set.qs, exploration_history=history, restart_counter=restart_counter or {'count': 0}, source_state=source, physical_feature=pack_hen_public_physical_feature(features, destroy_context=local_context), solver_context=solved),
             len(match_set.matches),
             default=0.0,
         )
@@ -212,9 +189,14 @@ def _build_score_ranked_action_candidates(
             for oh, oc in (match_set.matches[other],)
         )
 
+    preferred_stage_cache: dict[tuple, list[int]] = {}
+
     def preferred_stages(
         local: Sequence[int], index: int, removed: Sequence[int]
     ) -> list[int]:
+        cache_key = (tuple(local), int(index), tuple(removed))
+        if cache_key in preferred_stage_cache:
+            return list(preferred_stage_cache[cache_key])
         profile = profiles[index]
         best = max(1, min(max_stage, int(profile.get("best_stage", 1))))
         removed_stages = {
@@ -230,7 +212,9 @@ def _build_score_ranked_action_candidates(
                 stage,
             ),
         )
-        return stages[: min(3, len(stages))]
+        result = stages[: min(3, len(stages))]
+        preferred_stage_cache[cache_key] = result
+        return list(result)
 
     def coverage_ok(local: Sequence[int]) -> bool:
         hot_counts, cold_counts = coverage_counts(data, local, match_set.matches)

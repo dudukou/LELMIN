@@ -27,7 +27,7 @@ from ..physics import (
 )
 
 from ..strategy import (
-    default_compute_neighbor_score,
+    canonical_hen_score_fn,
 )
 
 from .split_merge import (
@@ -87,7 +87,7 @@ def _build_conditional_reroute_candidates(
         and float(profiles[index].get("best_q_upper", 0.0)) > 1e-9
         and _legacy_gap(data, match_set.matches[index]) > 0.0
     ]
-    score_fn = strategy.score_fn if strategy is not None else default_compute_neighbor_score
+    score_fn = strategy.score_fn if strategy is not None else canonical_hen_score_fn()
 
     def normalize(values: Sequence[float]) -> list[float]:
         finite = [float(value) if math.isfinite(float(value)) else 0.0 for value in values]
@@ -107,30 +107,7 @@ def _build_conditional_reroute_candidates(
     )
     source_hot, source_cold = coverage_counts(data, source, match_set.matches)
     source_raw_scores = finite_scores(
-        score_fn(
-            data,
-            source,
-            match_set.matches,
-            base=1.0,
-            hot_counts=source_hot,
-            cold_counts=source_cold,
-            qs=match_set.qs,
-            exploration_history=history,
-            restart_counter=restart_counter or {"count": 0},
-            max_stage=max_stage,
-            match_set=match_set,
-            repair_name="conditional_reroute",
-            source_state=source,
-            destroy_context={"source_state": source, "dropped": []},
-            physical_feature=pack_hen_public_physical_feature(
-                source_features,
-                destroy_context={"source_state": source, "dropped": []},
-            ),
-            physical_feature_names=HEN_PUBLIC_EDGE_FEATURE_NAMES,
-            physical_features=source_features,
-            physical_quantities=unpack_hen_public_edge_quantities(source_features),
-            solver_context=solved,
-        ),
+        score_fn(data, source, match_set.matches, base=1.0, hot_counts=source_hot, cold_counts=source_cold, qs=match_set.qs, exploration_history=history, restart_counter=restart_counter or {'count': 0}, source_state=source, physical_feature=pack_hen_public_physical_feature(source_features, destroy_context={'source_state': source, 'dropped': []}), solver_context=solved),
         len(source),
         default=0.0,
     )
@@ -160,30 +137,7 @@ def _build_conditional_reroute_candidates(
         )
         hot_counts, cold_counts = coverage_counts(data, local, match_set.matches)
         raw = finite_scores(
-            score_fn(
-                data,
-                local,
-                match_set.matches,
-                base=1.0,
-                hot_counts=hot_counts,
-                cold_counts=cold_counts,
-                qs=match_set.qs,
-                exploration_history=history,
-                restart_counter=restart_counter or {"count": 0},
-                max_stage=max_stage,
-                match_set=match_set,
-                repair_name="conditional_reroute",
-                source_state=source,
-                destroy_context=local_context,
-                physical_feature=pack_hen_public_physical_feature(
-                    features,
-                    destroy_context=local_context,
-                ),
-                physical_feature_names=HEN_PUBLIC_EDGE_FEATURE_NAMES,
-                physical_features=features,
-                physical_quantities=unpack_hen_public_edge_quantities(features),
-                solver_context=solved,
-            ),
+            score_fn(data, local, match_set.matches, base=1.0, hot_counts=hot_counts, cold_counts=cold_counts, qs=match_set.qs, exploration_history=history, restart_counter=restart_counter or {'count': 0}, source_state=source, physical_feature=pack_hen_public_physical_feature(features, destroy_context=local_context), solver_context=solved),
             len(source),
             default=0.0,
         )

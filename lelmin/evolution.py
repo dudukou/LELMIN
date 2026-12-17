@@ -44,6 +44,9 @@ def evolve_individual_two_stage(
     llm_complete: Callable[[str], str],
     reference_code: str | None = None,
     signature: str = HEN_SIGNATURE,
+    comparison_context: Mapping[str, Any] | None = None,
+    analyzer_builder: Callable[..., str] = build_analyzer_prompt,
+    coder_builder: Callable[..., str] | None = None,
 ) -> tuple[Individual, EvolutionTrace]:
     """Run the paper's Analyzer(c,f,p,pi) -> Coder(c,p,pi,eta) protocol."""
     mode = choose_reflection_mode(
@@ -51,25 +54,25 @@ def evolve_individual_two_stage(
         [{"fitness": ind.fitness} for ind in population],
     )
     if reference_code is None and population:
-        ranked = sorted(population, key=lambda ind: float(ind.fitness))
         if mode == "BestCmp":
-            reference_code = ranked[-1].code
+            reference_code = max(population, key=lambda ind: float(ind.fitness)).code
         elif mode == "WorstCmp":
-            reference_code = ranked[0].code
+            reference_code = min(population, key=lambda ind: float(ind.fitness)).code
     p = individual.profile or {}
     pi = individual.iterative_information or {}
-    analyzer_prompt = build_analyzer_prompt(
+    analyzer_prompt = analyzer_builder(
         mode=mode,
         c=individual.code,
         f=individual.fitness,
         p=p,
         pi=pi,
         reference_code=reference_code,
+        comparison_context=comparison_context,
     )
     analyzer_response = llm_complete(analyzer_prompt)
     eta = parse_eta(analyzer_response)
     complete_physical_score = "physical_feature" in individual.code
-    coder_builder = (
+    coder_builder = coder_builder or (
         build_full_function_coder_prompt
         if complete_physical_score
         else build_coder_prompt
@@ -77,7 +80,10 @@ def evolve_individual_two_stage(
     coder_prompt = coder_builder(
         c=individual.code,
         p=p,
-        pi=pi,
+        pi={key: val for key, val in pi.items() if key not in {
+            "fitness", "mean_relative_improvement", "measured_evaluation",
+            "relative_to_parent", "recent_offspring",
+        }},
         eta=eta,
         signature=signature,
     )

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import os
 import random
 from dataclasses import dataclass
 from typing import Callable, Iterable
@@ -15,7 +16,11 @@ class OperatorPairAOS:
     epsilon: float = 0.05
 
     def __post_init__(self) -> None:
-        self.weights = {pair: 1.0 for pair in self.pairs}
+        try:
+            self.weight_floor = max(0.0, float(os.environ.get("LELMIN_HEN_AOS_WEIGHT_FLOOR", "0.0")))
+        except ValueError:
+            self.weight_floor = 0.0
+        self.weights = {pair: max(1.0, self.weight_floor) for pair in self.pairs}
         self.counts = {pair: 0 for pair in self.pairs}
 
     def select(self, eligible: Iterable[tuple[int, str]] | None = None) -> tuple[int, str]:
@@ -31,7 +36,14 @@ class OperatorPairAOS:
         return pair
 
     def update(self, pair: tuple[int, str], reward: float) -> None:
-        self.weights[pair] = (1.0 - self.mu) * self.weights[pair] + self.mu * max(0.0, float(reward))
+        # A positive floor prevents an early unlucky batch from starving an
+        # operator family before it has had a chance to repair the topology.
+        # The reference profile uses a zero floor; a custom profile may opt in.
+        target = max(self.weight_floor, max(0.0, float(reward)))
+        self.weights[pair] = max(
+            self.weight_floor,
+            (1.0 - self.mu) * self.weights[pair] + self.mu * target,
+        )
 
 
 def sa_accept(current: float | None, candidate: float | None, temperature: float) -> tuple[bool, float]:

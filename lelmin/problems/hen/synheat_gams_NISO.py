@@ -1,21 +1,5 @@
-# synheat_cmu_niso_minlp.py
-# ------------------------------------------------------------
-# CMU/SYNHEAT-style NISO MINLP (stage-wise superstructure)
-# Goal: "尽量严格复刻" CMU GAMS 里 NISO 扩展的变量名/方程族风格：
-#   - Z(I,J,K), ZHU(J), ZCU(I)  (binary)
-#   - Q(I,J,K), QH(J), QC(I)    (heat duties)
-#   - THB(I,K) / TCB(J,K)       (stage boundary temperatures)
-#   - FH(I,J,K), FC(I,J,K)      (branch heat-capacity flow / split flow)
-#   - TH(I,J,K), TC(I,J,K)      (branch outlet temperatures)
-#   - DT1(I,J,K), DT2(I,J,K)    (approach temperatures)
-#   - SPLITH / SPLITC control (SPLIT=0/1/2/3 like CMU)
-#   - FORBID / REQUIR
-#   - QL/QU bounds
-#
-# Notes:
-# 1) 这是非凸 MINLP（binary + bilinear + nonlinear cost）
-# 2) 在“严格复刻”方向上：这里用 FH/FC + FLOWH/FLOWC + ENERBALH/ENERBALC + CHECK/MIX 结构
-# 3) 面积/成本函数统一使用严格 LMTD；仅在等端温差的可去奇点处使用解析极限。
+# Stage-wise heat exchanger network with non-isothermal mixing.
+# Hot streams enter at boundary 1 and cold streams at boundary K + 1.
 
 from __future__ import annotations
 from dataclasses import dataclass
@@ -28,7 +12,7 @@ except ImportError:  # pragma: no cover - script-style fallback
     from thermodynamics import lmtd_expression  # type: ignore
 
 # ----------------------------
-# Data container (CMU-like)
+# Network data
 # ----------------------------
 @dataclass
 class CMUData:
@@ -140,7 +124,7 @@ def build_cmu_synheat_niso_minlp(data: CMUData) -> pyo.ConcreteModel:
     m.ECH = pyo.Param(m.I, initialize=_ECH)
     m.ECC = pyo.Param(m.J, initialize=_ECC)
 
-    # Big-M for temperature approaches (CMU uses GAMMA(I,J))
+    # Big-M bounds for terminal temperature differences
     def _GAMMA(m, i, j):
         cands = [
             abs(pyo.value(m.TIIN[i]) - pyo.value(m.TJIN[j])),
@@ -181,7 +165,7 @@ def build_cmu_synheat_niso_minlp(data: CMUData) -> pyo.ConcreteModel:
     QUCS = _get_1d_map(data.QUCS, data.J, default=10**20)
     QLCS = _get_1d_map(data.QLCS, data.J, default=0.0)
 
-    # apply forbidden bounds (like GAMS sets QU=0)
+    # Set the upper duty bound to zero for forbidden matches.
     for (i, j), v in FORBID.items():
         if int(v) == 1:
             QUHC[(i, j)] = 0.0
@@ -210,7 +194,7 @@ def build_cmu_synheat_niso_minlp(data: CMUData) -> pyo.ConcreteModel:
     SPLIT = int(data.SPLIT)
 
     # ----------------------------
-    # Variables (CMU-like names)
+    # Decision variables
     # ----------------------------
     # structure binaries
     m.Z = pyo.Var(m.I, m.J, m.K, within=pyo.Binary)
@@ -242,12 +226,12 @@ def build_cmu_synheat_niso_minlp(data: CMUData) -> pyo.ConcreteModel:
     m.DT1 = pyo.Var(m.I, m.J, m.K, within=pyo.NonNegativeReals)
     m.DT2 = pyo.Var(m.I, m.J, m.K, within=pyo.NonNegativeReals)
 
-    # helper: SPH/SPC like CMU post-processing (can be vars or expressions)
+    # Number of active matches per stream and stage
     m.SPH = pyo.Expression(m.I, m.K, rule=lambda m, i, k: sum(m.Z[i, j, k] for j in m.J))
     m.SPC = pyo.Expression(m.J, m.K, rule=lambda m, j, k: sum(m.Z[i, j, k] for i in m.I))
 
     # ----------------------------
-    # Bounds / fixing inlet boundary temps like CMU
+    # Stream temperature bounds and inlet conditions
     # ----------------------------
     # THB hot: fixed at first boundary to TIIN
     for i in m.I:
@@ -271,7 +255,7 @@ def build_cmu_synheat_niso_minlp(data: CMUData) -> pyo.ConcreteModel:
                 m.DT2[i, j, k].setlb(pyo.value(m.TMAPP))
 
     # ----------------------------
-    # Core constraints (CMU-like families)
+    # Network constraints
     # ----------------------------
 
     # --- LOGIC / BOUNDS (QU/QL + binaries) ---
@@ -383,7 +367,7 @@ def build_cmu_synheat_niso_minlp(data: CMUData) -> pyo.ConcreteModel:
         return m.TCB[j, k] * m.FCJ[j] == sum(m.FC[i, j, k] * m.TC[i, j, k] for i in m.I) + m.FC0[j, k] * m.TCB[j, k + 1]
     m.MIXC = pyo.Constraint(m.J, m.K, rule=MIXC_rule)
 
-    # --- Global stream balances (TEH/TEC like synheat) ---
+    # Overall stream heat balances
     def TEH_rule(m, i):
         return m.ECH[i] == sum(m.Q[i, j, k] for j in m.J for k in m.K) + m.QC[i]
     m.TEH = pyo.Constraint(m.I, rule=TEH_rule)
@@ -392,7 +376,7 @@ def build_cmu_synheat_niso_minlp(data: CMUData) -> pyo.ConcreteModel:
         return m.ECC[j] == sum(m.Q[i, j, k] for i in m.I for k in m.K) + m.QH[j]
     m.TEC = pyo.Constraint(m.J, rule=TEC_rule)
 
-    # --- Utility coupling to targets (EQC/EQH like synheat) ---
+    # Terminal utilities and target temperatures
     def EQC_rule(m, i):
         return m.QC[i] == m.FCI[i] * (m.THB[i, lastB] - m.TIOUT[i])
     m.EQC = pyo.Constraint(m.I, rule=EQC_rule)
@@ -407,14 +391,11 @@ def build_cmu_synheat_niso_minlp(data: CMUData) -> pyo.ConcreteModel:
     m.MONTH = pyo.Constraint(m.I, m.K, rule=MONTH_rule)
 
     def MONTC_rule(m, j, k):
-        # cold warms up toward boundary 1, so TCB(j,k) >=? depends indexing:
-        # We set TCB fixed at last boundary= TJIN, and k decreases "upstream".
-        # In this indexing, a typical constraint is TCB(j,k) >= TCB(j,k+1)?? No.
-        # Here: TCB(j,k) should be >= TCB(j,k+1) because k is "closer to hot end".
+        # Cold streams warm as the boundary index decreases.
         return m.TCB[j, k] >= m.TCB[j, k + 1]
     m.MONTC = pyo.Constraint(m.J, m.K, rule=MONTC_rule)
 
-    # --- DT constraints (LOGDTH/LOGDTC style) ---
+    # Terminal temperature differences
     # DT1 <= THB_in - TC_out + GAMMA*(1-Z)
     def LOGDT1_rule(m, i, j, k):
         return m.DT1[i, j, k] <= (m.THB[i, k] - m.TC[i, j, k]) + m.GAMMA[i, j] * (1 - m.Z[i, j, k])
@@ -468,7 +449,7 @@ def build_cmu_synheat_niso_minlp(data: CMUData) -> pyo.ConcreteModel:
     m.CU_MINDT_COLD = pyo.Constraint(m.I, rule=CU_MINDT_COLD_rule)
 
     # ----------------------------
-    # U-values (CMU uses film coeff; we follow same physical idea)
+    # Overall heat transfer coefficients
     # ----------------------------
     def UHC(m, i, j):
         return 1.0 / (1.0 / m.CFI[i] + 1.0 / m.CFJ[j])
@@ -483,7 +464,7 @@ def build_cmu_synheat_niso_minlp(data: CMUData) -> pyo.ConcreteModel:
     m.UCU = pyo.Expression(m.I, rule=UCU)
 
     # ----------------------------
-    # Objective (CMU-style TAC composition with strict LMTD)
+    # Annual cost using the logarithmic mean temperature difference
     # ----------------------------
     eps = 1e-6
 
@@ -536,12 +517,13 @@ def build_cmu_synheat_niso_minlp(data: CMUData) -> pyo.ConcreteModel:
 
 
 # ------------------------------------------------------------
-# Optional: loader from instances.py.
-# It won’t have FORBID/REQUIR/QL/QU/SPLIT in that dataset,
-# so we set them to defaults (no forbids, no requires, QU=INF).
+# Load stream data and initialize optional match bounds.
 # ------------------------------------------------------------
 def load_from_compare_example(example_id: Any, SPLIT: int = 0) -> CMUData:
-    from instances import example as ExampleData
+    if __package__:
+        from .instances import example as ExampleData
+    else:
+        from instances import example as ExampleData
 
     # Normalize id: allow "1", 1, "example1", "example10", etc.
     if isinstance(example_id, str):
@@ -589,7 +571,6 @@ def load_from_compare_example(example_id: Any, SPLIT: int = 0) -> CMUData:
     I = sorted(thin.keys())
     J = sorted(tcin.keys())
 
-    # map to CMU-like names
     return CMUData(
         I=I,
         J=J,
@@ -619,39 +600,3 @@ def load_from_compare_example(example_id: Any, SPLIT: int = 0) -> CMUData:
         SPLIT=SPLIT,
         # leaving bounds/forbid/require as defaults -> "none"
     )
-
-
-if __name__ == "__main__":
-    import argparse
-
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--exampleid", type=str, default="example9")
-    parser.add_argument("--solver", type=str, default="scip")
-    parser.add_argument("--time", type=float, default=60.0)
-    parser.add_argument("--split", type=int, default=0, help="0 none, 1 hot, 2 cold, 3 both")
-    args = parser.parse_args()
-
-    data = load_from_compare_example(args.exampleid, SPLIT=args.split)
-    m = build_cmu_synheat_niso_minlp(data)
-
-    opt = pyo.SolverFactory(args.solver)
-    res = opt.solve(m, tee=True, options={"limits/time": args.time})
-    print(res.solver.status, res.solver.termination_condition)
-
-    # print selected matches
-    for i in m.I:
-        for j in m.J:
-            for k in m.K:
-                if pyo.value(m.Z[i, j, k]) > 0.5:
-                    print("HX", i, j, k, "Q=", pyo.value(m.Q[i, j, k]),
-                          "DT1=", pyo.value(m.DT1[i, j, k]),
-                          "DT2=", pyo.value(m.DT2[i, j, k]))
-                    
-    for j in m.J:
-          if pyo.value(m.ZHU[j]) > 0.5:
-               print("HU ->", j, "QH=", pyo.value(m.QH[j]))
-
-    for i in m.I:
-          if pyo.value(m.ZCU[i]) > 0.5:
-               print(i, "-> CU", "QC=", pyo.value(m.QC[i]))
-    print("TAC =", pyo.value(m.TAC))

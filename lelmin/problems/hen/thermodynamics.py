@@ -46,6 +46,11 @@ def lmtd(delta_t_1: float, delta_t_2: float) -> float:
         )
         return mean * correction
 
+    if centered >= 1.0 or centered <= -1.0:
+        # Floating-point rounding can push the centered ratio to exactly +-1
+        # even for strictly positive deltas; LMTD is then degenerate (one
+        # terminal difference -> 0) and must be flagged, not raise ValueError.
+        raise ThermodynamicDomainError("LMTD centered ratio outside valid domain")
     denominator = math.log1p(centered) - math.log1p(-centered)
     value = 2.0 * mean * centered / denominator
     if not math.isfinite(value) or value <= 0.0:

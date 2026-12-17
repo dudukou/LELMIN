@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import concurrent.futures
+import io
+import importlib.metadata
 import json
 import math
 import multiprocessing
@@ -9,12 +12,17 @@ import os
 import random
 import re
 import secrets
+import shutil
+import sys
 import textwrap
 import time
+import tokenize
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from .lns.hen.bundle_scoring import checked_joint_scores
 from .lns.hen import (
     HEN_PUBLIC_EDGE_FEATURE_NAMES,
     build_hen_public_edge_features,
@@ -25,7 +33,19 @@ from .lns.hen import (
 )
 from .evolution import EvolutionTrace, Individual, evolve_individual_two_stage
 from .fitness import mean_relative_improvement
-from .prompts import HEN_SIGNATURE
+from .prompts import HEN_SIGNATURE, build_initial_request_coder_prompt
+from .scoring_interface import (
+    HEN_ARGUMENTS,
+    HEN_MERGED_ARGUMENTS,
+    HEN_REQUEST_ARGUMENTS,
+    HEN_REQUEST_FUNCTION_HEADER,
+    HEN_UNIFIED_ARGUMENTS,
+    HEN_UNIFIED_FUNCTION_HEADER,
+    check_hen_score_signature,
+)
+from .search_feedback import evaluation_feedback, register_offspring_feedback
+from .profiles import aggregate_profiles, build_hen_profile
+from .tools.paths import profile_path
 
 
 DEFAULT_HEN_SEED_CODE = """
@@ -72,6 +92,8 @@ class RunnerConfig:
     cpu_limit_percent: float = 95.0
     cpu_reserve_cores: int = 2
     cpu_guard_poll_s: float = 5.0
+    analyzer_feedback: str = "rich"
+    shared_cache_dir: str | None = None
 
 
 @dataclass
@@ -88,11 +110,17 @@ class PopulationRecord:
     created_at: float = field(default_factory=time.time)
 
     def as_individual(self) -> Individual:
+        information = dict(self.iterative_information)
+        if os.environ.get("LELMIN_ANALYZER_FEEDBACK", "rich") == "aggregate":
+            for key in ("relative_to_parent", "recent_offspring", "measured_evaluation"):
+                information.pop(key, None)
+        else:
+            information["measured_evaluation"] = evaluation_feedback(self.evaluation)
         return Individual(
             code=self.code,
             fitness=float(self.fitness),
             profile=self.profile,
-            iterative_information=self.iterative_information,
+            iterative_information=information,
         )
 
 
@@ -121,6 +149,70 @@ def extract_code_block(text: str, function_name: str = "compute_neighbor_score")
     return textwrap.dedent(raw).strip()
 
 
+def _check_action_relabeling(
+    fn: Callable, is_request: bool, data: tuple, state: list[int],
+    matches: Sequence, kwargs: dict[str, Any],
+) -> None:
+    """Keep edges and repairs fixed while renumbering the destroy actions."""
+    dropped = ([0, 2], [1])
+    owners = (1, 0, 1)
+    rng = random.getstate()
+
+    def replay(order: tuple[int, int]) -> list[float]:
+        random.setstate(rng)
+        ids = [order.index(owner) for owner in owners]
+        repairs = []
+        for index, owner in enumerate(owners):
+            target = state.copy()
+            for edge in dropped[owner]:
+                target[edge] = 0
+            target[3 + index] = 1
+            repairs.append({"destroy_id": ids[index], "state": target, "features": {}})
+        inputs = dict(
+            kwargs,
+            action_features=[r["features"] for r in repairs],
+            action_feature_names=[],
+            action_states=[r["state"] for r in repairs],
+            candidate_bundle={
+                "matches": matches,
+                "qs": kwargs["qs"],
+                "destroy_actions": [
+                    {"destroy_id": pos, "dropped": list(dropped[owner])}
+                    for pos, owner in enumerate(order)
+                ],
+                "repair_actions": repairs,
+            },
+        )
+        args, inputs = deepcopy(((data, state, matches), inputs))
+        if is_request:
+            output = fn(dict(inputs, data=args[0], state=args[1], matches=args[2]))
+        else:
+            output = fn(*args, **inputs)
+        edges = list(output["neighbor_scores"])
+        scores = list(output["repair_scores"])
+        if len(edges) != len(matches) or len(scores) != len(repairs):
+            raise ValueError("Expected one score per edge and one per repair action")
+        pairs = checked_joint_scores(output["joint_scores"], ids)
+        values = [float(v) for v in edges + scores]
+        if not all(math.isfinite(v) for v in values):
+            raise ValueError("non-finite score")
+        return values + [v for index in sorted(pairs) for v in pairs[index]]
+
+    try:
+        original = replay((0, 1))
+        reordered = replay((1, 0))
+    finally:
+        random.setstate(rng)
+    if len(original) != len(reordered) or any(
+        not math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-9)
+        for a, b in zip(original, reordered)
+    ):
+        raise ValueError(
+            "Scores changed after renumbering destroy actions. Use destroy_id to "
+            "find the action and score its dropped edge indices."
+        )
+
+
 def validate_scoring_code(code: str, function_name: str = "compute_neighbor_score") -> str:
     """Return normalized code or raise ValueError with a public, deterministic reason."""
     cleaned = extract_code_block(code, function_name=function_name)
@@ -134,33 +226,32 @@ def validate_scoring_code(code: str, function_name: str = "compute_neighbor_scor
     if not funcs:
         raise ValueError(f"missing function {function_name}")
     lines = cleaned.splitlines()
-    if len(lines) > 320:
-        raise ValueError(f"scoring code has {len(lines)} lines, maximum is 320")
+    if len(lines) > 2048:
+        raise ValueError(f"scoring code has {len(lines)} lines, maximum is 2048")
     top_level_functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)]
-    if len(top_level_functions) != 1 or top_level_functions[0].name != function_name:
-        raise ValueError("scoring code must contain exactly one top-level function")
-    function = top_level_functions[0]
-    expected_arguments = [
-        "data",
-        "state",
-        "matches",
-        "base",
-        "qs",
-        "exploration_history",
-        "restart_counter",
-        "physical_feature",
-    ]
+    # The request contract permits private numerical helpers while retaining
+    # exactly one public entry point. Legacy contracts remain single-function.
+    public_functions = [node for node in top_level_functions if not node.name.startswith("_")]
+    if len(public_functions) != 1 or public_functions[0].name != function_name:
+        raise ValueError("scoring code must contain exactly one public function")
+    function = public_functions[0]
+    expected_arguments = HEN_ARGUMENTS
     actual_arguments = [argument.arg for argument in function.args.args]
     if (
         function.args.posonlyargs
-        or actual_arguments != expected_arguments
+        or actual_arguments not in (
+            expected_arguments, HEN_MERGED_ARGUMENTS, HEN_UNIFIED_ARGUMENTS,
+            HEN_REQUEST_ARGUMENTS
+        )
         or function.args.vararg is not None
         or function.args.kwonlyargs
-        or function.args.kwarg is None
-        or function.args.kwarg.arg != "kwargs"
+        or function.args.kwarg is not None
     ):
-        raise ValueError(f"scoring code must use the required signature: {HEN_SIGNATURE}")
-    for node in ast.walk(top_level_functions[0]):
+        raise ValueError(
+            "scoring code must use the legacy, merged, unified, or request signature: "
+            f"{HEN_SIGNATURE} or {HEN_REQUEST_FUNCTION_HEADER}"
+        )
+    for node in ast.walk(function):
         if isinstance(node, ast.Import):
             if any(alias.name not in {"math", "random"} for alias in node.names):
                 raise ValueError("scoring code may only import the standard math and random modules")
@@ -181,7 +272,15 @@ def validate_scoring_code(code: str, function_name: str = "compute_neighbor_scor
         "open(",
         "Path(",
     )
-    if any(token in cleaned for token in forbidden_tokens):
+    try:
+        scan_text = " ".join(
+            tok.string
+            for tok in tokenize.generate_tokens(io.StringIO(cleaned).readline)
+            if tok.type != tokenize.COMMENT
+        )
+    except (IndentationError, tokenize.TokenError):
+        scan_text = cleaned
+    if any(token in scan_text for token in forbidden_tokens):
         raise ValueError("scoring code uses a private helper, case lookup, or file access")
     namespace: dict[str, Any] = {}
     try:
@@ -191,33 +290,84 @@ def validate_scoring_code(code: str, function_name: str = "compute_neighbor_scor
     fn = namespace.get(function_name)
     if not callable(fn):
         raise ValueError(f"{function_name} is not callable")
+    check_hen_score_signature(fn)
+    is_merged = actual_arguments == HEN_MERGED_ARGUMENTS
+    is_unified = actual_arguments == HEN_UNIFIED_ARGUMENTS
+    is_request = actual_arguments == HEN_REQUEST_ARGUMENTS
     data, match_set = get_hen_interface("example1")
     smoke_matches = match_set.matches
     smoke_state = [0 for _ in smoke_matches]
     for i in range(min(3, len(smoke_state))):
         smoke_state[i] = 1
     physical_features = build_hen_public_edge_features(data, smoke_state, match_set)
+    rng = random.getstate()
     try:
-        out = fn(
-            data,
-            smoke_state,
-            smoke_matches,
+        call_args = (data, smoke_state, smoke_matches)
+        call_kwargs = dict(
             base=1.0,
-            qs=match_set.qs,
-            exploration_history={},
-            restart_counter={"count": 0},
-            match_set=match_set,
+            hot_counts=None, cold_counts=None, qs=match_set.qs,
+            exploration_history={}, restart_counter={"count": 0},
             physical_feature=pack_hen_public_physical_feature(physical_features),
-            physical_feature_names=HEN_PUBLIC_EDGE_FEATURE_NAMES,
-            physical_features=physical_features,
-            physical_quantities=unpack_hen_public_edge_quantities(physical_features),
+            solver_context=None, source_state=list(smoke_state),
         )
-        vals = list(out)
+        if is_merged or is_unified:
+            call_kwargs.update(
+                action_features=[{}],
+                action_feature_names=[],
+                action_states=[list(smoke_state)],
+            )
+        if is_unified:
+            call_kwargs["candidate_bundle"] = {
+                "destroy_actions": [{"dropped": [0]}],
+                "repair_actions": [{"destroy_id": 0, "state": list(smoke_state)}],
+            }
+        if is_request:
+            request = dict(call_kwargs)
+            request.update({"data": data, "state": smoke_state, "matches": smoke_matches})
+            request["action_features"] = [{}]
+            request["action_feature_names"] = []
+            request["action_states"] = [list(smoke_state)]
+            request["candidate_bundle"] = {
+                "destroy_actions": [{"dropped": [0]}],
+                "repair_actions": [{"destroy_id": 0, "state": list(smoke_state), "features": {}}],
+            }
+            out = fn(request)
+        else:
+            out = fn(*call_args, **call_kwargs)
+        neighbor_vals = (
+            list(out.get("neighbor_scores", []))
+            if isinstance(out, dict)
+            else list(out)
+        )
+        repair_vals = []
+        joint_vals = []
+        if (is_merged or is_unified or is_request) and isinstance(out, dict):
+            missing = {"neighbor_scores", "repair_scores", "joint_scores"} - set(out)
+            if missing:
+                raise ValueError(f"unified output is missing keys: {sorted(missing)}")
+            repair_vals = list(out.get("repair_scores", []))
+            joint_vals = out["joint_scores"]
+            if len(repair_vals) != 1:
+                raise ValueError(
+                    f"smoke call returned {len(repair_vals)} repair scores, expected 1"
+                )
+            checked_joint_scores(joint_vals, [0])
+            if is_unified or is_request:
+                _check_action_relabeling(
+                    fn, is_request, data, smoke_state, smoke_matches, call_kwargs
+                )
+        elif is_merged or is_unified or is_request:
+            raise ValueError("merged/unified scorer must return a dictionary")
     except Exception as exc:
         raise ValueError(f"smoke call failed: {exc}") from exc
-    if len(vals) != len(smoke_matches):
-        raise ValueError(f"smoke call returned {len(vals)} scores, expected {len(smoke_matches)}")
-    for value in vals:
+    finally:
+        random.setstate(rng)
+    if len(neighbor_vals) != len(smoke_matches):
+        raise ValueError(
+            f"smoke call returned {len(neighbor_vals)} neighbor scores, "
+            f"expected {len(smoke_matches)}"
+        )
+    for value in [*neighbor_vals, *repair_vals]:
         try:
             numeric = float(value)
         except Exception as exc:
@@ -287,7 +437,175 @@ def summarize_hen_evaluation(
         [case for case in cases if isinstance(case, Mapping)]
     )
     iteration_summary["mean_relative_improvement"] = fitness
-    return fitness, _aggregate_numeric_dicts(profiles), iteration_summary
+    profile = _aggregate_numeric_dicts(profiles)
+    for key in ("Dmax", "Smax"):
+        values = [float(row[key]) for row in profiles if key in row]
+        if values:
+            profile[key] = max(values)
+    return fitness, profile, iteration_summary
+
+
+def _require_complete_hen_evaluation(result: Mapping[str, Any], iterations: int) -> None:
+    rows = result.get("cases", [])
+    if not rows:
+        raise ValueError("HEN evaluation has no case results")
+    for row in rows:
+        if row.get("iterations") != iterations:
+            raise ValueError("incomplete HEN evaluation cannot enter fitness")
+        try:
+            initial, best = float(row["init_tac"]), float(row["best_tac"])
+            witness = row["best_strict_verification"]
+            valid = (math.isfinite(initial) and math.isfinite(best) and witness.get("feasible")
+                     and math.isclose(float(witness["tac"]), best, abs_tol=1e-4, rel_tol=1e-8))
+        except (KeyError, TypeError, ValueError, AttributeError):
+            valid = False
+        if not valid:
+            raise ValueError("HEN evaluation requires finite costs and a verified final witness")
+
+
+def _evaluation_protocol(config: RunnerConfig) -> dict[str, Any]:
+    """Fingerprint the actual search configuration, environment and source."""
+    fields = ("cases", "seeds", "destroy_sizes", "nt", "time_limit_s",
+              "seed_eval_trials", "state_time_limit_s", "initial_state_method",
+              "evaluation_parallelism")
+    source = hashlib.sha256()
+    for path in sorted(Path(__file__).parent.rglob("*.py")):
+        source.update(str(path.relative_to(Path(__file__).parent)).encode())
+        source.update(path.read_bytes())
+    assets = hashlib.sha256()
+    path = profile_path()
+    assets.update(path.name.encode())
+    assets.update(path.read_bytes())
+    executables = {}
+    executable = shutil.which("ipopt")
+    if executable:
+        path = Path(executable).resolve()
+        executables["ipopt"] = (str(path), path.stat().st_size, path.stat().st_mtime_ns)
+    return {
+        "schema_version": 1,
+        "shared_state_cache": bool(os.environ.get("LELMIN_STATE_CACHE_DIR")),
+        "configuration": {name: getattr(config, name) for name in fields},
+        "environment": {key: val for key, val in sorted(os.environ.items())
+                        if key.startswith("LELMIN_HEN_") or key in
+                        {"OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"}},
+        "source_sha256": source.hexdigest(),
+        "assets_sha256": assets.hexdigest(),
+        "python": sys.version,
+        "dependencies": {name: importlib.metadata.version(name)
+                         for name in ("numpy", "scipy", "pyomo")},
+        "solver_executables": executables,
+    }
+
+
+def _stamp_evaluation(result: dict, code: str, config: RunnerConfig) -> None:
+    protocol = _evaluation_protocol(config)
+    result["protocol"] = protocol
+    result["protocol_sha256"] = hashlib.sha256(
+        json.dumps(protocol, sort_keys=True, allow_nan=False).encode()
+    ).hexdigest()
+    result["code_sha256"] = hashlib.sha256(code.encode()).hexdigest()
+
+
+def _validate_resume(record: PopulationRecord, config: RunnerConfig) -> None:
+    expected: dict[str, Any] = {}
+    _stamp_evaluation(expected, record.code, config)
+    for key in ("protocol_sha256", "code_sha256"):
+        if record.evaluation.get(key) != expected[key]:
+            raise ValueError("Resume evaluation protocol/code differs or is missing; "
+                             "reevaluate the saved code with --seed-code")
+    _require_complete_hen_evaluation(record.evaluation, config.nt)
+    rows = record.evaluation.get("cases", [])
+    pairs = sorted((row.get("case"), row.get("seed")) for row in rows)
+    if pairs != sorted((case, seed) for case in config.cases for seed in config.seeds):
+        raise ValueError("Resume evaluation cases/seeds are incomplete or different")
+    if not rows or any(not row.get("evaluation_summary", {}).get("search_feedback") for row in rows):
+        raise ValueError("Resume records lack measured feedback; reevaluate their code")
+    fitness = mean_relative_improvement(rows)
+    if not math.isfinite(record.fitness) or not math.isclose(record.fitness, fitness, abs_tol=1e-12):
+        raise ValueError("Resume fitness disagrees with saved evaluations")
+
+
+def _training_profile(cases: Sequence[str]) -> dict[str, Any]:
+    profiles = [build_hen_profile(*get_hen_interface(case)) for case in cases]
+    return {"scope": "HEN incidence proxy, not a proven symbolic Eq.(4)-(8) extraction",
+            "training_cases": list(cases), "statistics": aggregate_profiles(profiles)}
+
+
+def _comparison_record(record: PopulationRecord) -> dict[str, Any]:
+    """Build a bounded, matched-evaluation view for the Analyzer.
+
+    The Analyzer should compare measured behavior, rather than infer it from
+    source-code text or a single aggregate fitness value.  This summary keeps
+    per-case TAC, phase metrics, and sampled decision-diversity counts while
+    omitting raw action traces, full state vectors and solver witnesses.
+    """
+    measured = evaluation_feedback(record.evaluation)
+    cases = []
+    for row in measured.get("cases", []):
+        if not isinstance(row, Mapping):
+            continue
+        behavior = row.get("behavior_summary")
+        if not isinstance(behavior, Mapping):
+            behavior = {"status": "unavailable"}
+        else:
+            behavior = dict(behavior)
+            # Detailed action samples remain in evaluation files. Do not let
+            # them displace later cases or other individuals in the prompt.
+            behavior.pop("decision_trace", None)
+        cases.append({
+            "case": row.get("case"),
+            "seed": row.get("seed"),
+            "initial_tac": row.get("initial_tac"),
+            "best_tac": row.get("best_tac"),
+            "relative_improvement": row.get("relative_improvement"),
+            "elapsed_s": row.get("elapsed_s"),
+            "iterations": row.get("iterations"),
+            "failure_counters": row.get("failure_counters", {}),
+            "behavior_summary": behavior,
+        })
+    return {
+        "id": record.id,
+        "generation": record.generation,
+        "parent_id": record.parent_id,
+        "fitness": float(record.fitness),
+        "iterative_information": {
+            key: val for key, val in record.iterative_information.items()
+            if val is None or isinstance(val, (str, int, float, bool))
+        },
+        "cases": cases,
+        "relative_to_parent": record.iterative_information.get(
+            "relative_to_parent", {}
+        ),
+        "recent_offspring": list(record.iterative_information.get(
+            "recent_offspring", []
+        ))[-2:],
+    }
+
+
+def build_analyzer_comparison_context(
+    parent: PopulationRecord,
+    population: Sequence[PopulationRecord],
+) -> dict[str, Any]:
+    """Expose parent/peer measurements for one Analyzer call.
+
+    All records in this context were evaluated with the same configured cases,
+    seeds and search budget.  The context is evidence for comparison, not a
+    replacement for the public scorer inputs and is never passed to generated
+    scoring code.
+    """
+    ranked = sorted(population, key=lambda rec: float(rec.fitness), reverse=True)
+    peers = [_comparison_record(rec) for rec in ranked if rec.id != parent.id]
+    return {
+        "comparison_contract": {
+            "matched_cases_seeds_budget": True,
+            "tac_change_percent": "100*(candidate_tac/parent_tac-1); negative is better",
+            "decision_comparison": "observational; same discrete source does not prove identical continuous context",
+        },
+        "parent": _comparison_record(parent),
+        "peers": peers,
+        "best_id": max(population, key=lambda rec: float(rec.fitness)).id if population else None,
+        "worst_id": min(population, key=lambda rec: float(rec.fitness)).id if population else None,
+    }
 
 
 def evaluate_code_as_record(
@@ -317,7 +635,11 @@ def evaluate_code_as_record(
         seed_eval_trials=config.seed_eval_trials,
         state_time_limit_s=config.state_time_limit_s,
         initial_state_method=config.initial_state_method,
+        move_trace_path=str(Path(checkpoint_path).with_suffix(".moves.jsonl")) if checkpoint_path else None,
+        move_trace_every=1,
     )
+    _require_complete_hen_evaluation(result, config.nt)
+    _stamp_evaluation(result, cleaned, config)
     fitness, profile, iterative_information = summarize_hen_evaluation(result)
     return PopulationRecord(
         id=record_id,
@@ -419,6 +741,8 @@ def _evaluate_case_seed_task(
         seed_eval_trials=config.seed_eval_trials,
         state_time_limit_s=config.state_time_limit_s,
         initial_state_method=config.initial_state_method,
+        move_trace_path=str(Path(checkpoint_path).with_suffix(".moves.jsonl")),
+        move_trace_every=1,
     )
 
 
@@ -429,7 +753,14 @@ def _merge_evaluation_results(results: Sequence[Mapping[str, Any]]) -> dict[str,
         if isinstance(rows, list):
             cases.extend(dict(row) for row in rows if isinstance(row, Mapping))
     fitness = mean_relative_improvement(cases)
-    return {"overall": fitness, "fitness": fitness, "cases": cases}
+    cases.sort(key=lambda row: (str(row.get("case")), int(row.get("seed", 0))))
+    distinct_starts = {
+        case: len({tuple(row.get("evaluation_summary", {}).get("initial_state", []))
+                   for row in cases if row.get("case") == case})
+        for case in {row.get("case") for row in cases}
+    }
+    return {"overall": fitness, "fitness": fitness, "cases": cases,
+            "distinct_initial_states_per_case": distinct_starts}
 
 
 def evaluate_code_specs_parallel(
@@ -532,9 +863,14 @@ def evaluate_code_specs_parallel(
             errors[record_id] = f"received {len(rows)} evaluations, expected {expected}"
             continue
         result = _merge_evaluation_results(rows)
+        try:
+            _require_complete_hen_evaluation(result, config.nt)
+        except ValueError as exc:
+            errors[record_id] = str(exc)
+            continue
+        _stamp_evaluation(result, str(spec["code"]), config)
         fitness, profile, iterative_information = summarize_hen_evaluation(result)
-        records.append(
-            PopulationRecord(
+        record = PopulationRecord(
                 id=record_id,
                 code=str(spec["code"]),
                 fitness=fitness,
@@ -549,7 +885,8 @@ def evaluate_code_specs_parallel(
                 iterative_information=iterative_information,
                 evaluation=result,
             )
-        )
+        _write_json(checkpoint_dir / f"{record_id}_evaluation.json", asdict(record))
+        records.append(record)
     return records, errors
 
 
@@ -569,6 +906,56 @@ def _write_best_code(path: Path, population: Sequence[PopulationRecord]) -> None
     path.write_text(population[0].code.rstrip() + "\n", encoding="utf-8")
 
 
+def _generate_initial_unified_population(
+    *,
+    llm_complete: Callable[[str], str],
+    size: int,
+    retries: int,
+    output_dir: Path,
+    problem_profile: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Generate and validate generation zero with Coder, without a seed code."""
+    generated: list[str] = []
+    seen: set[str] = set()
+    failures: dict[str, str] = {}
+    prompt = build_initial_request_coder_prompt(
+        signature=HEN_REQUEST_FUNCTION_HEADER,
+        problem_profile=problem_profile,
+    )
+    audit_dir = output_dir / "initial_coder"
+    audit_dir.mkdir(parents=True, exist_ok=True)
+    (audit_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
+    for index in range(max(1, int(size))):
+        last_error = "unknown generation error"
+        for attempt in range(max(1, int(retries))):
+            try:
+                response = llm_complete(prompt)
+                audit_dir = output_dir / "initial_coder"
+                audit_dir.mkdir(parents=True, exist_ok=True)
+                (audit_dir / f"response_{index}_{attempt}.txt").write_text(
+                    str(response), encoding="utf-8"
+                )
+                code = validate_scoring_code(str(response))
+                key = ast.dump(ast.parse(code), include_attributes=False)
+                if key in seen:
+                    raise ValueError("duplicate initial program")
+                seen.add(key)
+                generated.append(code)
+                (audit_dir / f"accepted_{index}.py").write_text(
+                    code + "\n", encoding="utf-8"
+                )
+                break
+            except Exception as exc:
+                last_error = str(exc)
+        else:
+            failures[str(index)] = last_error
+    if failures:
+        _write_json(output_dir / "initial_coder_errors.json", failures)
+    if len(generated) != max(1, int(size)):
+        raise RuntimeError(f"Coder produced {len(generated)} of {size} distinct valid initial scorers: {failures}")
+    return generated
+
+
 def load_population(path: str | Path) -> list[PopulationRecord]:
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(data, list):
@@ -582,8 +969,14 @@ def run_hen_evolution(
     llm_complete: Callable[[str], str] | None,
     seed_codes: Sequence[str] | None = None,
     resume_population: Sequence[PopulationRecord] | None = None,
+    resume_generation: int | None = None,
 ) -> list[PopulationRecord]:
     """Run a compact public LELMIN evolution loop for HEN scoring functions."""
+    if config.analyzer_feedback not in {"rich", "aggregate"}:
+        raise ValueError("analyzer_feedback must be rich or aggregate")
+    if config.shared_cache_dir is not None:
+        os.environ["LELMIN_STATE_CACHE_DIR"] = str(Path(config.shared_cache_dir).expanduser().resolve())
+    os.environ["LELMIN_ANALYZER_FEEDBACK"] = config.analyzer_feedback
     if not config.seeds:
         config.seeds = (secrets.randbits(63),)
     if config.random_seed is None:
@@ -603,17 +996,33 @@ def run_hen_evolution(
     checkpoint_dir = out / "eval_checkpoints"
     cpu_guard_log = out / "cpu_guard.jsonl"
     generation_log = out / "generation_status.jsonl"
-    out.mkdir(parents=True, exist_ok=True)
-    _write_json(out / "config.json", asdict(config))
-
     population = list(resume_population or [])
     if population:
+        for record in population:
+            _validate_resume(record, config)
+        if resume_generation is None or resume_generation < max(record.generation for record in population):
+            raise ValueError("resume_generation must identify the completed checkpoint, not the creation generation of surviving programs")
+        if pops_dir.exists() and any(pops_dir.glob("population_generation_*.json")):
+            raise ValueError("Use a new output directory for a resumed population")
         population = manage_population(population, config.pop_size)
-    else:
+    out.mkdir(parents=True, exist_ok=True)
+    _write_json(out / "config.json", asdict(config))
+    base_generation = int(resume_generation) if population else 0
+    if not population:
         generation_started_at = time.time()
         initial_codes = list(seed_codes or [])
         if not initial_codes:
-            initial_codes = [DEFAULT_HEN_SEED_CODE]
+            if llm_complete is None:
+                raise RuntimeError(
+                    "llm_complete is required to generate the initial unified Coder population"
+                )
+            initial_codes = _generate_initial_unified_population(
+                llm_complete=llm_complete,
+                size=max(1, int(config.pop_size)),
+                retries=max(1, int(config.llm_retries)),
+                output_dir=out,
+                problem_profile=_training_profile(config.cases),
+            )
         seed_specs = [
             {
                 "record_id": f"g0_seed{idx}",
@@ -648,8 +1057,8 @@ def run_hen_evolution(
             },
         )
 
-    _write_population(pops_dir / "population_generation_0.json", population)
-    _write_best_code(best_dir / "best_generation_0.py", population)
+    _write_population(pops_dir / f"population_generation_{base_generation}.json", population)
+    _write_best_code(best_dir / f"best_generation_{base_generation}.py", population)
     _write_best_code(out / "best.py", population)
 
     if int(config.generations) <= 0:
@@ -657,7 +1066,7 @@ def run_hen_evolution(
     if llm_complete is None:
         raise RuntimeError("llm_complete is required when generations > 0")
 
-    for generation in range(1, int(config.generations) + 1):
+    for generation in range(base_generation + 1, base_generation + int(config.generations) + 1):
         generation_started_at = time.time()
         pending_specs: list[dict[str, Any]] = []
         trace_payloads: dict[str, dict[str, Any]] = {}
@@ -680,6 +1089,9 @@ def run_hen_evolution(
                     population=population,
                     llm_complete=llm_complete,
                     retries=max(1, int(config.llm_retries)),
+                    comparison_context=build_analyzer_comparison_context(
+                        parent, population
+                    ),
                 )
                 child_code = validate_scoring_code(child.code)
                 pending_specs.append(
@@ -708,6 +1120,13 @@ def run_hen_evolution(
             checkpoint_dir=checkpoint_dir,
             cpu_guard_log=cpu_guard_log,
         )
+        attempt_errors = dict(evaluation_errors)
+        attempt_errors.update({identifier: payload.get("error", "generation failed")
+                               for identifier, payload in trace_payloads.items()
+                               if payload.get("status") == "failed"})
+        attempt_specs = [{"record_id": identifier, "parent_id": payload.get("parent_id")}
+                         for identifier, payload in trace_payloads.items()]
+        register_offspring_feedback(population, offspring, attempt_errors, attempt_specs)
         record_by_id = {record.id: record for record in offspring}
         for child_id, trace_payload in trace_payloads.items():
             record = record_by_id.get(child_id)
@@ -749,17 +1168,28 @@ def _evolve_with_retries(
     population: Sequence[PopulationRecord],
     llm_complete: Callable[[str], str],
     retries: int,
+    comparison_context: Mapping[str, Any] | None = None,
 ) -> tuple[Individual, EvolutionTrace]:
     last_error: Exception | None = None
     individuals = [rec.as_individual() for rec in population]
     parent_ind = parent.as_individual()
     for _ in range(max(1, int(retries))):
         try:
+            retry_context = dict(comparison_context or {})
+            if last_error is not None:
+                retry_context["previous_validation_error"] = str(last_error)
             child, trace = evolve_individual_two_stage(
                 individual=parent_ind,
                 population=individuals,
                 llm_complete=llm_complete,
-                signature=HEN_SIGNATURE,
+                signature=(
+                    HEN_REQUEST_FUNCTION_HEADER
+                    if "def compute_neighbor_score(request" in parent.code
+                    else (HEN_UNIFIED_FUNCTION_HEADER
+                          if "action_states" in parent.code
+                          else HEN_SIGNATURE)
+                ),
+                comparison_context=retry_context,
             )
             child.code = validate_scoring_code(child.code)
             return child, trace

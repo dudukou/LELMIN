@@ -1,0 +1,9 @@
+Network data for the separate recalculations in Figures S3-S5
+
+The input data in streams.csv correspond to Examples 8-10 of the corrected table. The H13C7 utility prices are 250 and 25 USD/(kW year) for heating and cooling, respectively. The minimum allowable approach temperature was 1 K. The number of stages was allowed to vary. Figure S4 uses nine stages and has a minimum approach of 7.862937 K, outside the original limits of seven stages and 8 K.
+
+In each figure file, positive stages run from left to right. Hot streams flow in increasing order of stage number and cold streams in decreasing order. A stream with multiple process matches in the same stage splits into parallel branches that mix after heat exchange. Each split fraction is relative to the total process stream heat capacity flow rate. Stage 0 denotes a terminal utility exchanger after all process matches on the affected stream. HU and CU denote hot and cold utilities. Utility-side branch capacities and fractions are left blank.
+
+The first heat duty column and branch capacity flow rates retain the precision of the calculation files. Calculated values carry additional digits to allow for checking and do not indicate physical measurement precision. The last two columns reproduce the printed figure labels and are rounded to one decimal place.
+
+For each countercurrent exchanger, dT_1 is hot inlet minus cold outlet, and dT_2 is hot outlet minus cold inlet. LMTD = (dT_1 - dT_2) / ln(dT_1/dT_2), using the common temperature difference when equal. The inverse heat transfer coefficient is the sum of the two inverse film coefficients. Area A = Q/(U LMTD). Each unit contributes a + b A^n to annual equipment costs. Utility expenditure is Q times the respective unit price. The network TAC is the sum of these costs over all units. See networks.csv for a, b and n and the aggregate results.

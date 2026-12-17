@@ -69,7 +69,16 @@ def load_pyomo_model(path: str | Path) -> Any:
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot load Pyomo model from {model_path}")
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    try:
+        spec.loader.exec_module(module)
+    except RecursionError:
+        # Generated autocorr files contain exceptionally long additions. Keep
+        # their bytes intact and regroup the same monomials for the compiler.
+        if not model_path.name.startswith("autocorr_bern"):
+            raise
+        from .tools.models import execute_generated_autocorr
+
+        execute_generated_autocorr(module, model_path)
     if hasattr(module, "build_model") and callable(module.build_model):
         return module.build_model()
     if hasattr(module, "model"):
@@ -80,7 +89,11 @@ def load_pyomo_model(path: str | Path) -> Any:
 def load_benchmark_bks(
     repository_root: str | Path,
     problem: str,
+    *,
+    dataset: str = "corrected",
 ) -> dict[str, Any]:
+    if dataset not in ("corrected", "historical") or (problem != "hen" and dataset != "corrected"):
+        raise ValueError("Dataset selection is specific to the HEN benchmark")
     repository = Path(repository_root).resolve()
     if problem == "hen":
         root = repository / "benchmarks" / "hen"
@@ -89,11 +102,12 @@ def load_benchmark_bks(
         )
         records = [
             json.loads((root / relative).read_text(encoding="utf-8"))
-            for relative in manifest.get("bks", {}).values()
+            for relative in manifest["historical_bks" if dataset == "historical" else "bks"].values()
         ]
         return {
             "schema_version": 1,
             "problem": "hen",
+            "dataset": dataset,
             "objective_sense": manifest.get("objective_sense", "minimize"),
             "objective_name": manifest.get("objective_name"),
             "records": records,

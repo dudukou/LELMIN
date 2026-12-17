@@ -14,7 +14,7 @@ from ..physics import (
 )
 from ..strategy import (
     _compute_destroy_scores,
-    default_compute_neighbor_score,
+    canonical_hen_score_fn,
 )
 from ..types import HENStrategyProgram
 from ....problems.hen.standalone_verify import verify_fixed_solution
@@ -68,7 +68,7 @@ def _strict_fixed_q_tac(
     result = verify_fixed_solution(
         case,
         state=[int(value) for value in state],
-        q=q_rows,
+        q=q_rows, allocate_branches=True, emat_tol=1e-7,
     )
     tac = result.get("tac")
     if not result.get("feasible") or tac is None or not math.isfinite(float(tac)):
@@ -184,12 +184,13 @@ def build_fixed_q_stage_polish_candidates(
     source_tac: float | None = None
     source_result: dict[str, Any] = {}
     if q_rows:
-        source_tac, source_result = _strict_fixed_q_tac(case, source, q_rows)
+        source_result = solved or {}
+        source_tac = source_result.get("tac")
 
     score_fn = (
         strategy.score_fn
         if strategy is not None and callable(strategy.score_fn)
-        else default_compute_neighbor_score
+        else canonical_hen_score_fn()
     )
     edge_scores = _compute_destroy_scores(
         score_fn,
@@ -226,7 +227,7 @@ def build_fixed_q_stage_polish_candidates(
     def screen(candidate: Sequence[int]) -> tuple[float | None, dict[str, Any]]:
         if source_tac is None:
             return None, {}
-        return _strict_fixed_q_tac(case, candidate, q_rows)
+        return _strict_fixed_q_tac(case, match_set.expand_state(candidate), q_rows)
 
     def min_lmtd(result: dict[str, Any]) -> float:
         return min(
@@ -315,6 +316,7 @@ def build_fixed_q_stage_polish_candidates(
                 float(improvement) if improvement is not None else None
             ),
             "fixed_q_feasible": bool(fixed_q_tac is not None),
+            "strict_record": result if fixed_q_tac is not None else None,
             "fixed_q_screen_status": (
                 "feasible"
                 if fixed_q_tac is not None

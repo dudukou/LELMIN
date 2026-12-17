@@ -1,0 +1,34 @@
+cff-version: 1.2.0
+message: "Please cite this software version and the accompanying Chemical Engineering Science article."
+title: "LELMIN"
+type: software
+version: "0.1.8rc7"
+authors:
+  - family-names: Yang
+    given-names: Hangrui
+  - family-names: Hong
+    given-names: Xiaodong
+  - family-names: Wang
+    given-names: Jingdai
+  - family-names: Yang
+    given-names: Yongrong
+  - family-names: Liao
+    given-names: Zuwei
+references:
+  - type: article
+    doi: "10.1016/j.ces.2026.125669"
+    journal: "Chemical Engineering Science"
+    volume: 341
+    year: 2027
+    title: "Large Language Model-Driven Adaptive Large Neighborhood Search for Designing Large-Scale Heat Exchanger Networks"
+    authors:
+      - family-names: Yang
+        given-names: Hangrui
+      - family-names: Hong
+        given-names: Xiaodong
+      - family-names: Wang
+        given-names: Jingdai
+      - family-names: Yang
+        given-names: Yongrong
+      - family-names: Liao
+        given-names: Zuwei

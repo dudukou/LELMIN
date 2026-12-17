@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+import os
 from collections import Counter, defaultdict
 from typing import Any, Callable, Sequence
 
@@ -88,6 +89,8 @@ def _destroy_macro_motif_v24_with_context(
     }
     stats = _dynamic_destroy_stats(exploration_history)
     drop_counter: Counter[tuple[int, ...]] = stats["drop_counter"]
+    if os.environ.get("LELMIN_HEN_SCORE_OWNS_HISTORY") == "1":
+        drop_counter = Counter()  # Shared exclusion of nonseparable set-history penalty.
 
     incident_hot: defaultdict[str, list[int]] = defaultdict(list)
     incident_cold: defaultdict[str, list[int]] = defaultdict(list)
@@ -98,8 +101,12 @@ def _destroy_macro_motif_v24_with_context(
         if c != "CU":
             incident_cold[str(c)].append(index)
 
+    ownership = os.environ.get("LELMIN_HEN_SCORE_OWNERSHIP", "legacy").strip().lower()
+    default_auxiliary = "0.0" if ownership in {"flat", "top3", "si_g_destroy_repair", "si_g_owns_physics", "random"} else "0.75"
+    auxiliary_weight = max(0.0, float(os.environ.get("LELMIN_HEN_MACRO_AUX_WEIGHT", default_auxiliary)))
+
     def physical_rank(index: int) -> float:
-        return float(scores[index]) + 0.75 * float(delete_scores[index])
+        return float(scores[index]) + auxiliary_weight * float(delete_scores[index])
 
     def fill_connected(seed: Sequence[int], preferred: Sequence[int]) -> tuple[int, ...]:
         selected: list[int] = []
@@ -273,9 +280,16 @@ def _destroy_macro_motif_v24_with_context(
         value = raw_value + 0.30 * float(stream_links) - repeat_penalty + random.random() * 0.20
         ranked_blocks.append((value, motif, block, meta))
     ranked_blocks.sort(reverse=True, key=lambda item: item[0])
-    shortlist = ranked_blocks[: min(5, len(ranked_blocks))]
-    weights = [max(1e-6, value - shortlist[-1][0] + 0.25) for value, _, _, _ in shortlist]
-    selected_pos = random.choices(range(len(shortlist)), weights=weights, k=1)[0]
+    if os.environ.get("LELMIN_HEN_RANK_SAMPLING", "0") == "1":
+        from ..rank_sampling import sample_ranked_subset
+        shortlist = ranked_blocks
+        selected_pos = sample_ranked_subset(
+            list(range(len(shortlist))), [row[0] for row in shortlist], 1
+        )[0]
+    else:
+        shortlist = ranked_blocks[: min(5, len(ranked_blocks))]
+        weights = [max(1e-6, value - shortlist[-1][0] + 0.25) for value, _, _, _ in shortlist]
+        selected_pos = random.choices(range(len(shortlist)), weights=weights, k=1)[0]
     _, motif, drop, motif_meta = shortlist[selected_pos]
 
     destroyed = state.copy()
