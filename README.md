@@ -5,7 +5,7 @@
 This repository provides the open-source implementation of the LELMIN framework introduced in the following paper.<br>
 本仓库提供以下论文所提出的 LELMIN 框架的开源实现。
 
-This work was carried out in collaboration with the [ZJUChEPSE](https://github.com/ZJUChEPSE) research group at Zhejiang University.
+This work was conducted within the [ZJUChEPSE](https://github.com/ZJUChEPSE) research group at Zhejiang University.
 
 The source code is also available at [ZJUChEPSE/LELMIN](https://github.com/ZJUChEPSE/LELMIN).
 
